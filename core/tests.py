@@ -836,3 +836,505 @@ class CategoryAPITests(APITestCase):
         # Category still exists
         self.assertTrue(Category.objects.filter(id=self.active_category.id).exists())
 
+
+# ==============================================================================
+# Product API Tests (Step 5)
+# ==============================================================================
+
+class ProductAPITests(APITestCase):
+    """
+    Test suite for Product REST APIs: creation, listing, detail retrieval,
+    search, multi-criteria filtering, pricing logic, stock updates, permissions,
+    and pagination.
+    """
+
+    TEST_IMAGE_BYTES = (
+        b'\x47\x49\x46\x38\x39\x61\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff'
+        b'\x00\x00\x00\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00'
+        b'\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b'
+    )
+
+    def setUp(self):
+        # 1. Admin User & Token
+        self.admin_user = User.objects.create_user(
+            username='prod_admin',
+            email='prod_admin@freshveg.com',
+            password='AdminPassword123!',
+            first_name='Product',
+            last_name='Admin',
+            is_staff=True,
+        )
+        UserProfile.objects.create(
+            user=self.admin_user,
+            phone_number='9876541001',
+            role='admin',
+            is_verified=True,
+        )
+        self.admin_token = Token.objects.create(user=self.admin_user)
+
+        # 2. Customer User & Token
+        self.customer_user = User.objects.create_user(
+            username='prod_customer',
+            email='prod_customer@freshveg.com',
+            password='CustomerPassword123!',
+            first_name='Product',
+            last_name='Customer',
+        )
+        UserProfile.objects.create(
+            user=self.customer_user,
+            phone_number='9876541002',
+            role='customer',
+            is_verified=True,
+        )
+        self.customer_token = Token.objects.create(user=self.customer_user)
+
+        # 3. Test Categories
+        self.cat_root = Category.objects.create(
+            name='Root Vegetables',
+            slug='root-vegetables',
+            description='Carrots, potatoes, radishes and beets.',
+            is_active=True,
+        )
+        self.cat_leafy = Category.objects.create(
+            name='Leafy Greens',
+            slug='leafy-greens',
+            description='Spinach, methi, coriander and lettuce.',
+            is_active=True,
+        )
+
+        # 4. Test Products
+        self.prod_carrot = Product.objects.create(
+            category=self.cat_root,
+            name='Desi Red Carrot',
+            slug='desi-red-carrot',
+            sku='VEG-CARROT-001',
+            description='Crunchy red sweet winter carrots.',
+            price=Decimal('40.00'),
+            discount_price=Decimal('35.00'),
+            unit='kg',
+            stock_quantity=50,
+            is_available=True,
+            is_active=True,
+        )
+        self.prod_potato = Product.objects.create(
+            category=self.cat_root,
+            name='Organic Agra Potato',
+            slug='organic-agra-potato',
+            sku='VEG-POTATO-001',
+            description='Freshly dug organic baking potatoes.',
+            price=Decimal('30.00'),
+            discount_price=None,
+            unit='kg',
+            stock_quantity=100,
+            is_available=True,
+            is_active=True,
+        )
+        self.prod_spinach = Product.objects.create(
+            category=self.cat_leafy,
+            name='Fresh Palak Spinach',
+            slug='fresh-palak-spinach',
+            sku='VEG-SPINACH-001',
+            description='Pesticide-free tender spinach leaves.',
+            price=Decimal('25.00'),
+            discount_price=Decimal('20.00'),
+            unit='bunch',
+            stock_quantity=0,
+            is_available=False,
+            is_active=True,
+        )
+        self.prod_inactive = Product.objects.create(
+            category=self.cat_leafy,
+            name='Seasonal Rare Fenugreek',
+            slug='seasonal-rare-fenugreek',
+            sku='VEG-METHI-001',
+            description='Seasonal off-market fenugreek.',
+            price=Decimal('80.00'),
+            discount_price=None,
+            unit='bunch',
+            stock_quantity=15,
+            is_available=True,
+            is_active=False,
+        )
+
+    # 1. Product Creation Tests
+    def test_product_creation_admin_success(self):
+        """Test admin can add a new vegetable product."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        payload = {
+            "name": "Fresh Organic Cauliflower",
+            "category": self.cat_root.id,
+            "description": "White crisp fresh cauliflower heads.",
+            "price": "45.00",
+            "discount_price": "40.00",
+            "unit": "piece",
+            "stock_quantity": 30,
+            "is_active": True,
+        }
+        response = self.client.post('/api/products/', payload)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertIn('product', response.data)
+        prod_data = response.data['product']
+        self.assertEqual(prod_data['name'], 'Fresh Organic Cauliflower')
+        self.assertEqual(prod_data['slug'], 'fresh-organic-cauliflower')
+        self.assertEqual(prod_data['effective_price'], '40.00')
+        self.assertEqual(prod_data['final_price'], '40.00')
+        self.assertTrue(prod_data['is_available'])
+        self.assertTrue(Product.objects.filter(name='Fresh Organic Cauliflower').exists())
+
+    def test_product_creation_with_image_upload(self):
+        """Test product creation with multipart image file upload."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        image_file = SimpleUploadedFile(
+            name='cauliflower.gif',
+            content=self.TEST_IMAGE_BYTES,
+            content_type='image/gif',
+        )
+        payload = {
+            "name": "Farm Cabbage",
+            "category": self.cat_root.id,
+            "description": "Crisp green cabbage.",
+            "price": "30.00",
+            "unit": "piece",
+            "stock_quantity": 20,
+            "image": image_file,
+        }
+        response = self.client.post('/api/products/', payload, format='multipart')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        prod = Product.objects.get(name='Farm Cabbage')
+        self.assertTrue(prod.image)
+        if prod.image and hasattr(prod.image, 'path') and os.path.exists(prod.image.path):
+            os.remove(prod.image.path)
+
+    def test_product_creation_customer_rejected(self):
+        """Test customer cannot create products (403 Forbidden)."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.customer_token.key}')
+        payload = {
+            "name": "Customer Veg",
+            "category": self.cat_root.id,
+            "price": "10.00",
+        }
+        response = self.client.post('/api/products/', payload)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_product_creation_unauthenticated_rejected(self):
+        """Test unauthenticated user cannot create products (401 Unauthorized)."""
+        payload = {
+            "name": "Anonymous Veg",
+            "category": self.cat_root.id,
+            "price": "10.00",
+        }
+        response = self.client.post('/api/products/', payload)
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    # 2. Product Listing & Visibility Tests
+    def test_product_listing_public_returns_only_active(self):
+        """Test public product listing excludes inactive products."""
+        response = self.client.get('/api/products/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        # Response is paginated: results key
+        results = response.data.get('results', response.data)
+        names = [item['name'] for item in results]
+        self.assertIn('Desi Red Carrot', names)
+        self.assertIn('Organic Agra Potato', names)
+        self.assertIn('Fresh Palak Spinach', names)
+        self.assertNotIn('Seasonal Rare Fenugreek', names)
+
+    def test_product_listing_admin_can_include_inactive(self):
+        """Test admin with ?include_inactive=true sees inactive products."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        response = self.client.get('/api/products/?include_inactive=true')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        results = response.data.get('results', response.data)
+        names = [item['name'] for item in results]
+        self.assertIn('Seasonal Rare Fenugreek', names)
+
+    def test_product_listing_customer_cannot_include_inactive(self):
+        """Test regular customer cannot view inactive products even with flag."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.customer_token.key}')
+        response = self.client.get('/api/products/?include_inactive=true')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        results = response.data.get('results', response.data)
+        names = [item['name'] for item in results]
+        self.assertNotIn('Seasonal Rare Fenugreek', names)
+
+    def test_product_pagination(self):
+        """Test pagination divides product listings into page chunks."""
+        # Create 12 additional active products to exceed default page_size (10)
+        for i in range(12):
+            Product.objects.create(
+                category=self.cat_root,
+                name=f"Extra Veg {i+1}",
+                price=Decimal('20.00'),
+                stock_quantity=10,
+                is_active=True,
+            )
+
+        response = self.client.get('/api/products/?page=1')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn('count', response.data)
+        self.assertIn('next', response.data)
+        self.assertEqual(len(response.data['results']), 10)
+
+        # Page 2
+        response_p2 = self.client.get('/api/products/?page=2')
+        self.assertEqual(response_p2.status_code, status.HTTP_200_OK)
+        self.assertGreater(len(response_p2.data['results']), 0)
+
+    # 3. Product Details Tests
+    def test_product_details_active_public(self):
+        """Test public retrieval of an active product by ID."""
+        response = self.client.get(f'/api/products/{self.prod_carrot.id}/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['id'], self.prod_carrot.id)
+        self.assertEqual(response.data['name'], 'Desi Red Carrot')
+        self.assertEqual(response.data['category_details']['name'], 'Root Vegetables')
+        self.assertEqual(response.data['effective_price'], '35.00')
+        self.assertEqual(response.data['final_price'], '35.00')
+        self.assertTrue(response.data['is_available'])
+
+    def test_product_details_inactive_public_404(self):
+        """Test public retrieval of an inactive product returns 404."""
+        response = self.client.get(f'/api/products/{self.prod_inactive.id}/')
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_product_details_inactive_admin_succeeds(self):
+        """Test admin retrieval of an inactive product succeeds."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        response = self.client.get(f'/api/products/{self.prod_inactive.id}/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['id'], self.prod_inactive.id)
+
+    def test_product_details_nonexistent_404(self):
+        """Test 404 response for nonexistent product ID."""
+        response = self.client.get('/api/products/999999/')
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    # 4. Search and Filtering Tests
+    def test_product_search_by_name_and_description(self):
+        """Test search query matching name or description."""
+        # By name
+        res1 = self.client.get('/api/products/?search=carrot')
+        results1 = res1.data.get('results', res1.data)
+        self.assertEqual(len(results1), 1)
+        self.assertEqual(results1[0]['name'], 'Desi Red Carrot')
+
+        # By description
+        res2 = self.client.get('/api/products/?search=baking')
+        results2 = res2.data.get('results', res2.data)
+        self.assertEqual(len(results2), 1)
+        self.assertEqual(results2[0]['name'], 'Organic Agra Potato')
+
+    def test_product_filtering_by_category_id_and_slug(self):
+        """Test filtering by category ID and category slug."""
+        # By ID
+        res_id = self.client.get(f'/api/products/?category={self.cat_root.id}')
+        results_id = res_id.data.get('results', res_id.data)
+        names_id = [p['name'] for p in results_id]
+        self.assertIn('Desi Red Carrot', names_id)
+        self.assertIn('Organic Agra Potato', names_id)
+        self.assertNotIn('Fresh Palak Spinach', names_id)
+
+        # By slug
+        res_slug = self.client.get('/api/products/?category=leafy-greens')
+        results_slug = res_slug.data.get('results', res_slug.data)
+        names_slug = [p['name'] for p in results_slug]
+        self.assertIn('Fresh Palak Spinach', names_slug)
+        self.assertNotIn('Desi Red Carrot', names_slug)
+
+    def test_product_filtering_by_price_range(self):
+        """Test filtering by min_price and max_price."""
+        response = self.client.get('/api/products/?min_price=28&max_price=35')
+        results = response.data.get('results', response.data)
+        names = [p['name'] for p in results]
+        self.assertIn('Organic Agra Potato', names) # 30.00
+        self.assertNotIn('Desi Red Carrot', names)   # 40.00
+        self.assertNotIn('Fresh Palak Spinach', names) # 25.00
+
+    def test_product_filtering_by_availability(self):
+        """Test filtering by is_available boolean parameter."""
+        # Available only
+        res_avail = self.client.get('/api/products/?is_available=true')
+        results_avail = res_avail.data.get('results', res_avail.data)
+        names_avail = [p['name'] for p in results_avail]
+        self.assertIn('Desi Red Carrot', names_avail)
+        self.assertNotIn('Fresh Palak Spinach', names_avail) # stock=0, is_available=False
+
+        # Unavailable only
+        res_unavail = self.client.get('/api/products/?is_available=false')
+        results_unavail = res_unavail.data.get('results', res_unavail.data)
+        names_unavail = [p['name'] for p in results_unavail]
+        self.assertIn('Fresh Palak Spinach', names_unavail)
+        self.assertNotIn('Desi Red Carrot', names_unavail)
+
+    def test_product_ordering(self):
+        """Test ordering products by price ascending and descending."""
+        # Price ascending
+        res_asc = self.client.get(f'/api/products/?category={self.cat_root.id}&ordering=price')
+        results_asc = res_asc.data.get('results', res_asc.data)
+        self.assertEqual(results_asc[0]['name'], 'Organic Agra Potato') # 30.00
+        self.assertEqual(results_asc[1]['name'], 'Desi Red Carrot')       # 40.00
+
+        # Price descending
+        res_desc = self.client.get(f'/api/products/?category={self.cat_root.id}&ordering=-price')
+        results_desc = res_desc.data.get('results', res_desc.data)
+        self.assertEqual(results_desc[0]['name'], 'Desi Red Carrot')       # 40.00
+        self.assertEqual(results_desc[1]['name'], 'Organic Agra Potato') # 30.00
+
+    # 5. Pricing and Validation Tests
+    def test_negative_price_validation(self):
+        """Test product creation fails when price is negative."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        payload = {
+            "name": "Negative Price Veg",
+            "category": self.cat_root.id,
+            "price": "-15.00",
+        }
+        response = self.client.post('/api/products/', payload)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('price', response.data)
+
+    def test_discount_price_validation_exceeding_regular_price(self):
+        """Test discount price cannot be greater than or equal to regular price."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        # discount > price
+        payload1 = {
+            "name": "Invalid Discount 1",
+            "category": self.cat_root.id,
+            "price": "50.00",
+            "discount_price": "60.00",
+        }
+        res1 = self.client.post('/api/products/', payload1)
+        self.assertEqual(res1.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('discount_price', res1.data)
+
+        # discount == price
+        payload2 = {
+            "name": "Invalid Discount 2",
+            "category": self.cat_root.id,
+            "price": "50.00",
+            "discount_price": "50.00",
+        }
+        res2 = self.client.post('/api/products/', payload2)
+        self.assertEqual(res2.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('discount_price', res2.data)
+
+    def test_negative_discount_price_validation(self):
+        """Test discount price cannot be negative."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        payload = {
+            "name": "Negative Discount",
+            "category": self.cat_root.id,
+            "price": "50.00",
+            "discount_price": "-5.00",
+        }
+        response = self.client.post('/api/products/', payload)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('discount_price', response.data)
+
+    # 6. Stock Management & Permissions Tests
+    def test_negative_stock_validation(self):
+        """Test product creation fails with negative stock."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        payload = {
+            "name": "Negative Stock Veg",
+            "category": self.cat_root.id,
+            "price": "30.00",
+            "stock_quantity": -5,
+        }
+        response = self.client.post('/api/products/', payload)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('stock_quantity', response.data)
+
+    def test_automatic_availability_on_zero_stock_and_replenishment(self):
+        """Test stock becoming 0 sets is_available=False; replenishing sets is_available=True."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+
+        # 1. Deplete stock to 0
+        patch_res = self.client.patch(
+            f'/api/products/{self.prod_carrot.id}/',
+            {"stock_quantity": 0},
+        )
+        self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
+        self.prod_carrot.refresh_from_db()
+        self.assertEqual(self.prod_carrot.stock_quantity, 0)
+        self.assertFalse(self.prod_carrot.is_available)
+
+        # 2. Replenish stock to 25
+        replenish_res = self.client.patch(
+            f'/api/products/{self.prod_carrot.id}/',
+            {"stock_quantity": 25},
+        )
+        self.assertEqual(replenish_res.status_code, status.HTTP_200_OK)
+        self.prod_carrot.refresh_from_db()
+        self.assertEqual(self.prod_carrot.stock_quantity, 25)
+        self.assertTrue(self.prod_carrot.is_available)
+
+    def test_stock_update_dedicated_endpoint_admin(self):
+        """Test admin can update stock via dedicated /api/products/{id}/stock/ endpoint."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        payload = {"stock_quantity": 80}
+        response = self.client.post(f'/api/products/{self.prod_carrot.id}/stock/', payload)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['product']['stock_quantity'], 80)
+        self.prod_carrot.refresh_from_db()
+        self.assertEqual(self.prod_carrot.stock_quantity, 80)
+        self.assertTrue(self.prod_carrot.is_available)
+
+    def test_stock_update_dedicated_endpoint_unauthorized_customers(self):
+        """Test customers cannot update stock via dedicated endpoint (403 Forbidden)."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.customer_token.key}')
+        payload = {"stock_quantity": 999}
+        response = self.client.post(f'/api/products/{self.prod_carrot.id}/stock/', payload)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_stock_update_dedicated_endpoint_negative_stock_rejected(self):
+        """Test dedicated stock update endpoint rejects negative stock."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        payload = {"stock_quantity": -10}
+        response = self.client.post(f'/api/products/{self.prod_carrot.id}/stock/', payload)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('stock_quantity', response.data)
+
+    # 7. Update and Delete Tests
+    def test_product_update_admin(self):
+        """Test admin can partially update product via PATCH."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        payload = {
+            "description": "Updated premium winter carrots.",
+            "price": "42.00",
+        }
+        response = self.client.patch(f'/api/products/{self.prod_carrot.id}/', payload)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.prod_carrot.refresh_from_db()
+        self.assertEqual(self.prod_carrot.description, "Updated premium winter carrots.")
+        self.assertEqual(self.prod_carrot.price, Decimal('42.00'))
+
+    def test_product_update_customer_rejected(self):
+        """Test customer cannot update product (403 Forbidden)."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.customer_token.key}')
+        payload = {"price": "1.00"}
+        response = self.client.patch(f'/api/products/{self.prod_carrot.id}/', payload)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_product_deletion_admin_success(self):
+        """Test admin can delete product without orders."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        temp_prod = Product.objects.create(
+            category=self.cat_root,
+            name="Temporary Turnip",
+            price=Decimal('20.00'),
+            stock_quantity=10,
+        )
+        prod_id = temp_prod.id
+
+        response = self.client.delete(f'/api/products/{prod_id}/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(Product.objects.filter(id=prod_id).exists())
+
+    def test_product_deletion_customer_rejected(self):
+        """Test customer cannot delete product (403 Forbidden)."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.customer_token.key}')
+        response = self.client.delete(f'/api/products/{self.prod_carrot.id}/')
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+

@@ -3,14 +3,16 @@ API Views for FreshVeg User Authentication, Profile Management, and Category Cat
 """
 
 import os
+from decimal import Decimal
 from django.db import models
 from rest_framework import status, permissions
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.authtoken.models import Token
-from .models import Category
-from .permissions import IsAdminOrReadOnly
+from .models import Category, Product
+from .permissions import IsAdminOrReadOnly, IsAdminUserRole
 from .serializers import (
     UserRegistrationSerializer,
     UserLoginSerializer,
@@ -18,6 +20,8 @@ from .serializers import (
     UserSummarySerializer,
     ChangePasswordSerializer,
     CategorySerializer,
+    ProductSerializer,
+    ProductStockUpdateSerializer,
 )
 
 
@@ -297,4 +301,245 @@ class CategoryDetailAPIView(APIView):
                 {"error": "Cannot delete category because it has active products associated with it."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+
+# ==============================================================================
+# Product Views & Pagination (Step 5)
+# ==============================================================================
+
+class ProductPagination(PageNumberPagination):
+    """Standard pagination for product listings."""
+    page_size = 10
+    page_size_query_param = 'page_size'
+    max_page_size = 100
+
+
+class ProductListCreateAPIView(APIView):
+    """
+    GET  /api/products/ - List active products with search, filtering, and pagination.
+    POST /api/products/ - Add new vegetable/product (Admin only).
+    """
+    permission_classes = [IsAdminOrReadOnly]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+
+    def get(self, request, *args, **kwargs):
+        is_admin = bool(
+            request.user
+            and request.user.is_authenticated
+            and (
+                request.user.is_staff
+                or (hasattr(request.user, 'profile') and request.user.profile.role == 'admin')
+            )
+        )
+        include_inactive = request.query_params.get('include_inactive', '').lower() == 'true'
+
+        if is_admin and include_inactive:
+            qs = Product.objects.all().select_related('category')
+        else:
+            qs = Product.objects.filter(is_active=True).select_related('category')
+
+        # 1. Search (partial, case-insensitive match on name or description)
+        search_query = request.query_params.get('search', '').strip()
+        if search_query:
+            qs = qs.filter(
+                models.Q(name__icontains=search_query) | models.Q(description__icontains=search_query)
+            )
+
+        # 2. Category filter (by ID or slug)
+        category_param = request.query_params.get('category', '').strip()
+        if category_param:
+            if category_param.isdigit():
+                qs = qs.filter(category_id=int(category_param))
+            else:
+                qs = qs.filter(category__slug__iexact=category_param)
+
+        # 3. Price range filters
+        min_price = request.query_params.get('min_price', '').strip()
+        if min_price:
+            try:
+                qs = qs.filter(price__gte=Decimal(min_price))
+            except (ValueError, ArithmeticError):
+                pass
+
+        max_price = request.query_params.get('max_price', '').strip()
+        if max_price:
+            try:
+                qs = qs.filter(price__lte=Decimal(max_price))
+            except (ValueError, ArithmeticError):
+                pass
+
+        # 4. Availability filter
+        is_available_param = request.query_params.get('is_available', '').strip().lower()
+        if is_available_param in ['true', '1']:
+            qs = qs.filter(is_available=True)
+        elif is_available_param in ['false', '0']:
+            qs = qs.filter(is_available=False)
+
+        # 5. Ordering
+        ordering = request.query_params.get('ordering', '').strip()
+        valid_orderings = [
+            'price', '-price',
+            'name', '-name',
+            'created_at', '-created_at',
+            'stock_quantity', '-stock_quantity',
+        ]
+        if ordering in valid_orderings:
+            qs = qs.order_by(ordering)
+        else:
+            qs = qs.order_by('-created_at')
+
+        # 6. Pagination
+        paginator = ProductPagination()
+        page = paginator.paginate_queryset(qs, request)
+        if page is not None:
+            serializer = ProductSerializer(page, many=True, context={'request': request})
+            return paginator.get_paginated_response(serializer.data)
+
+        serializer = ProductSerializer(qs, many=True, context={'request': request})
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    def post(self, request, *args, **kwargs):
+        serializer = ProductSerializer(data=request.data, context={'request': request})
+        if serializer.is_valid():
+            product = serializer.save()
+            return Response(
+                {
+                    "message": "Product created successfully.",
+                    "product": ProductSerializer(product, context={'request': request}).data,
+                },
+                status=status.HTTP_201_CREATED,
+            )
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+
+class ProductDetailAPIView(APIView):
+    """
+    GET    /api/products/{id}/ - Retrieve product details.
+    PUT    /api/products/{id}/ - Full update (Admin only).
+    PATCH  /api/products/{id}/ - Partial update with image replacement (Admin only).
+    DELETE /api/products/{id}/ - Delete product and clean up image safely (Admin only).
+    """
+    permission_classes = [IsAdminOrReadOnly]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+
+    def get_object(self, pk, user):
+        try:
+            product = Product.objects.select_related('category').get(pk=pk)
+        except Product.DoesNotExist:
+            return None
+
+        is_admin = bool(
+            user
+            and user.is_authenticated
+            and (
+                user.is_staff
+                or (hasattr(user, 'profile') and user.profile.role == 'admin')
+            )
+        )
+        if not product.is_active and not is_admin:
+            return None
+        return product
+
+    def get(self, request, pk, *args, **kwargs):
+        product = self.get_object(pk, request.user)
+        if not product:
+            return Response(
+                {"detail": "Product not found or unavailable."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        serializer = ProductSerializer(product, context={'request': request})
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    def put(self, request, pk, *args, **kwargs):
+        product = Product.objects.filter(pk=pk).first()
+        if not product:
+            return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        old_image = product.image
+        serializer = ProductSerializer(product, data=request.data, context={'request': request})
+        if serializer.is_valid():
+            if 'image' in request.FILES and old_image:
+                cleanup_file_safely(old_image, Product, 'image')
+            updated = serializer.save()
+            return Response(
+                {
+                    "message": "Product updated successfully.",
+                    "product": ProductSerializer(updated, context={'request': request}).data,
+                },
+                status=status.HTTP_200_OK,
+            )
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    def patch(self, request, pk, *args, **kwargs):
+        product = Product.objects.filter(pk=pk).first()
+        if not product:
+            return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        old_image = product.image
+        serializer = ProductSerializer(product, data=request.data, partial=True, context={'request': request})
+        if serializer.is_valid():
+            if 'image' in request.FILES and old_image:
+                cleanup_file_safely(old_image, Product, 'image')
+            updated = serializer.save()
+            return Response(
+                {
+                    "message": "Product updated successfully.",
+                    "product": ProductSerializer(updated, context={'request': request}).data,
+                },
+                status=status.HTTP_200_OK,
+            )
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    def delete(self, request, pk, *args, **kwargs):
+        product = Product.objects.filter(pk=pk).first()
+        if not product:
+            return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        try:
+            image_to_delete = product.image
+            product.delete()
+            if image_to_delete:
+                cleanup_file_safely(image_to_delete, Product, 'image')
+            return Response(
+                {"message": "Product deleted successfully."},
+                status=status.HTTP_200_OK,
+            )
+        except models.ProtectedError:
+            return Response(
+                {"error": "Cannot delete product because it is associated with existing order items."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+
+class ProductStockUpdateAPIView(APIView):
+    """
+    POST/PATCH /api/products/{id}/stock/ - Dedicated stock quantity update (Admin only).
+    """
+    permission_classes = [IsAdminUserRole]
+
+    def _update_stock(self, request, pk):
+        product = Product.objects.filter(pk=pk).first()
+        if not product:
+            return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        serializer = ProductStockUpdateSerializer(data=request.data)
+        if serializer.is_valid():
+            new_stock = serializer.validated_data['stock_quantity']
+            product.stock_quantity = new_stock
+            product.save()
+            return Response(
+                {
+                    "message": "Product stock updated successfully.",
+                    "product": ProductSerializer(product, context={'request': request}).data,
+                },
+                status=status.HTTP_200_OK,
+            )
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    def post(self, request, pk, *args, **kwargs):
+        return self._update_stock(request, pk)
+
+    def patch(self, request, pk, *args, **kwargs):
+        return self._update_stock(request, pk)
+
 

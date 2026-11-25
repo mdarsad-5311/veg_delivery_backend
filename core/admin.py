@@ -84,8 +84,8 @@ class DeliverySlotAdmin(admin.ModelAdmin):
 
 @admin.register(Product)
 class ProductAdmin(admin.ModelAdmin):
-    list_display = ('name', 'sku', 'category', 'price', 'discount_price', 'unit', 'stock_quantity', 'is_available', 'is_featured')
-    list_filter = ('is_available', 'is_featured', 'category')
+    list_display = ('name', 'sku', 'category', 'price', 'discount_price', 'unit', 'stock_quantity', 'is_available', 'is_active', 'is_featured')
+    list_filter = ('is_available', 'is_active', 'is_featured', 'category')
     search_fields = ('name', 'sku', 'slug', 'description')
     prepopulated_fields = {'slug': ('name',)}
     raw_id_fields = ('category',)

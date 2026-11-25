@@ -2,11 +2,12 @@
 Serializers for FreshVeg Authentication and User Management.
 """
 
+from decimal import Decimal
 from rest_framework import serializers
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
-from .models import UserProfile, Cart, Category
+from .models import UserProfile, Cart, Category, Product
 
 
 # ==============================================================================
@@ -324,4 +325,118 @@ class CategorySerializer(serializers.ModelSerializer):
         if qs.exists():
             raise serializers.ValidationError("A category with this name already exists.")
         return name_clean
+
+
+# ==============================================================================
+# Product Serializers (Step 5)
+# ==============================================================================
+
+class CategorySummarySerializer(serializers.ModelSerializer):
+    """Compact summary of category for nested product representations."""
+    class Meta:
+        model = Category
+        fields = ['id', 'name', 'slug', 'image']
+        read_only_fields = fields
+
+
+class ProductSerializer(serializers.ModelSerializer):
+    """
+    Serializer for Product model supporting full CRUD, automatic slug generation,
+    pricing calculations, stock validation, and image upload.
+    """
+    category_details = CategorySummarySerializer(source='category', read_only=True)
+    effective_price = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    final_price = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    in_stock = serializers.BooleanField(read_only=True)
+
+    class Meta:
+        model = Product
+        fields = [
+            'id',
+            'name',
+            'slug',
+            'sku',
+            'category',
+            'category_details',
+            'description',
+            'image',
+            'price',
+            'discount_price',
+            'effective_price',
+            'final_price',
+            'unit',
+            'stock_quantity',
+            'is_available',
+            'is_active',
+            'is_featured',
+            'in_stock',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = [
+            'id',
+            'slug',
+            'sku',
+            'category_details',
+            'effective_price',
+            'final_price',
+            'in_stock',
+            'created_at',
+            'updated_at',
+        ]
+
+    def validate_name(self, value):
+        name_clean = value.strip()
+        if not name_clean:
+            raise serializers.ValidationError("Product name cannot be blank.")
+        return name_clean
+
+    def validate_price(self, value):
+        if value < Decimal('0.00'):
+            raise serializers.ValidationError("Price cannot be negative.")
+        return value
+
+    def validate_stock_quantity(self, value):
+        if value < 0:
+            raise serializers.ValidationError("Stock quantity cannot be negative.")
+        return value
+
+    def validate_discount_price(self, value):
+        if value is not None and value < Decimal('0.00'):
+            raise serializers.ValidationError("Discount price cannot be negative.")
+        return value
+
+    def validate(self, attrs):
+        price = attrs.get('price')
+        if price is None and self.instance:
+            price = self.instance.price
+
+        discount_price = attrs.get('discount_price')
+        if discount_price is None and self.instance and 'discount_price' not in attrs:
+            discount_price = self.instance.discount_price
+
+        if discount_price is not None and price is not None:
+            if discount_price >= price:
+                raise serializers.ValidationError({
+                    "discount_price": "Discount price must be strictly less than the regular price."
+                })
+        return attrs
+
+
+class ProductStockUpdateSerializer(serializers.Serializer):
+    """Serializer for administrative stock quantity updates."""
+    stock_quantity = serializers.IntegerField(
+        min_value=0,
+        required=True,
+        error_messages={"min_value": "Stock quantity cannot be negative."}
+    )
+
 

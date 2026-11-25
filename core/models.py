@@ -4,6 +4,7 @@ Defines models for Users, Profiles, Categories, Products, Images,
 Addresses, Cart, Orders, OrderItems, Payments, and DeliverySlots.
 """
 
+import uuid
 from decimal import Decimal
 from django.db import models
 from django.contrib.auth.models import User
@@ -178,24 +179,34 @@ class Product(models.Model):
     """
     Fresh farm product listing with pricing, inventory and unit details.
     """
+    UNIT_CHOICES = [
+        ('kg', 'kg'),
+        ('gram', 'gram'),
+        ('piece', 'piece'),
+        ('bunch', 'bunch'),
+        ('dozen', 'dozen'),
+    ]
+
     category = models.ForeignKey(
         Category,
         on_delete=models.PROTECT,
         related_name='products',
     )
     name = models.CharField(max_length=200, db_index=True)
-    slug = models.SlugField(max_length=220, unique=True, db_index=True)
+    slug = models.SlugField(max_length=220, unique=True, blank=True, db_index=True)
     sku = models.CharField(
-        max_length=50,
+        max_length=60,
         unique=True,
+        blank=True,
         db_index=True,
         help_text="Stock Keeping Unit / unique product code.",
     )
-    description = models.TextField()
+    description = models.TextField(blank=True, default='')
+    image = models.ImageField(upload_to='products/', blank=True, null=True)
     price = models.DecimalField(
         max_digits=10,
         decimal_places=2,
-        validators=[MinValueValidator(Decimal('0.01'))],
+        validators=[MinValueValidator(Decimal('0.00'))],
         help_text="Regular price in INR (₹).",
     )
     discount_price = models.DecimalField(
@@ -208,14 +219,16 @@ class Product(models.Model):
     )
     unit = models.CharField(
         max_length=20,
-        default='1 kg',
-        help_text="Packaging unit (e.g. 1 kg, 500 g, 1 piece, 1 bunch, 250 g).",
+        default='kg',
+        help_text="Packaging unit (e.g. kg, gram, piece, bunch, dozen).",
     )
     stock_quantity = models.PositiveIntegerField(
         default=0,
+        validators=[MinValueValidator(0)],
         help_text="Available stock quantity in units.",
     )
     is_available = models.BooleanField(default=True, db_index=True)
+    is_active = models.BooleanField(default=True, db_index=True)
     is_featured = models.BooleanField(default=False, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -228,9 +241,14 @@ class Product(models.Model):
     @property
     def effective_price(self):
         """Returns the active selling price considering discounts."""
-        if self.discount_price and self.discount_price < self.price:
+        if self.discount_price is not None and self.discount_price > Decimal('0.00') and self.discount_price < self.price:
             return self.discount_price
         return self.price
+
+    @property
+    def final_price(self):
+        """Alias for effective selling price."""
+        return self.effective_price
 
     @property
     def in_stock(self):
@@ -238,8 +256,38 @@ class Product(models.Model):
 
     def clean(self):
         super().clean()
-        if self.discount_price is not None and self.discount_price >= self.price:
-            raise ValidationError({'discount_price': "Discount price must be strictly less than the regular price."})
+        if self.price is not None and self.price < Decimal('0.00'):
+            raise ValidationError({'price': "Price cannot be negative."})
+        if self.stock_quantity is not None and self.stock_quantity < 0:
+            raise ValidationError({'stock_quantity': "Stock quantity cannot be negative."})
+        if self.discount_price is not None:
+            if self.discount_price < Decimal('0.00'):
+                raise ValidationError({'discount_price': "Discount price cannot be negative."})
+            if self.price is not None and self.discount_price >= self.price:
+                raise ValidationError({'discount_price': "Discount price must be strictly less than the regular price."})
+
+    def save(self, *args, **kwargs):
+        if not self.slug and self.name:
+            base_slug = slugify(self.name)
+            slug = base_slug
+            counter = 1
+            while Product.objects.filter(slug=slug).exclude(pk=self.pk).exists():
+                slug = f"{base_slug}-{counter}"
+                counter += 1
+            self.slug = slug
+
+        if not self.sku:
+            prefix = slugify(self.name)[:8].upper().replace('-', '') or 'PROD'
+            unique_suffix = uuid.uuid4().hex[:6].upper()
+            self.sku = f"VEG-{prefix}-{unique_suffix}"
+
+        # Stock and availability auto-synchronization
+        if self.stock_quantity <= 0:
+            self.is_available = False
+        elif self.is_active:
+            self.is_available = True
+
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.name} ({self.unit}) - ₹{self.price}"
