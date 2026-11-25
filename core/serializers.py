@@ -1,0 +1,284 @@
+"""
+Serializers for FreshVeg Authentication and User Management.
+"""
+
+from rest_framework import serializers
+from django.contrib.auth.models import User
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
+from .models import UserProfile, Cart
+
+
+# ==============================================================================
+# User & Profile Output Serializers
+# ==============================================================================
+
+class UserSummarySerializer(serializers.ModelSerializer):
+    """Compact summary of user and profile information."""
+    phone_number = serializers.CharField(source='profile.phone_number', read_only=True)
+    role = serializers.CharField(source='profile.role', read_only=True)
+    is_verified = serializers.BooleanField(source='profile.is_verified', read_only=True)
+    full_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = User
+        fields = [
+            'id',
+            'username',
+            'email',
+            'first_name',
+            'last_name',
+            'full_name',
+            'phone_number',
+            'role',
+            'is_verified',
+        ]
+        read_only_fields = fields
+
+    def get_full_name(self, obj):
+        name = f"{obj.first_name} {obj.last_name}".strip()
+        return name if name else obj.username
+
+
+class UserProfileSerializer(serializers.ModelSerializer):
+    """Full user profile for viewing and editing."""
+    full_name = serializers.CharField(required=False, write_only=True)
+    email = serializers.EmailField(required=False)
+    phone_number = serializers.CharField(source='profile.phone_number', required=False)
+    profile_image = serializers.ImageField(source='profile.profile_image', required=False, allow_null=True)
+    date_of_birth = serializers.DateField(source='profile.date_of_birth', required=False, allow_null=True)
+    gender = serializers.CharField(source='profile.gender', required=False, allow_null=True)
+    role = serializers.CharField(source='profile.role', read_only=True)
+    is_verified = serializers.BooleanField(source='profile.is_verified', read_only=True)
+    created_at = serializers.DateTimeField(source='profile.created_at', read_only=True)
+
+    class Meta:
+        model = User
+        fields = [
+            'id',
+            'username',
+            'email',
+            'first_name',
+            'last_name',
+            'full_name',
+            'phone_number',
+            'profile_image',
+            'date_of_birth',
+            'gender',
+            'role',
+            'is_verified',
+            'created_at',
+        ]
+        read_only_fields = ['id', 'username', 'role', 'is_verified', 'created_at']
+
+    def to_representation(self, instance):
+        ret = super().to_representation(instance)
+        name = f"{instance.first_name} {instance.last_name}".strip()
+        ret['full_name'] = name if name else instance.username
+        return ret
+
+    def validate_email(self, value):
+        user = self.instance
+        if value and User.objects.filter(email__iexact=value).exclude(pk=user.pk).exists():
+            raise serializers.ValidationError("An account with this email address already exists.")
+        return value.lower()
+
+    def validate_phone_number(self, value):
+        user = self.instance
+        if value and UserProfile.objects.filter(phone_number=value).exclude(user=user).exists():
+            raise serializers.ValidationError("An account with this phone number already exists.")
+        return value
+
+    def update(self, instance, validated_data):
+        profile_data = validated_data.pop('profile', {})
+        full_name = validated_data.pop('full_name', None)
+
+        if full_name is not None:
+            parts = full_name.strip().split(' ', 1)
+            instance.first_name = parts[0]
+            instance.last_name = parts[1] if len(parts) > 1 else ''
+
+        if 'email' in validated_data:
+            instance.email = validated_data['email']
+
+        instance.save()
+
+        # Update profile fields safely
+        profile = instance.profile
+        for attr, value in profile_data.items():
+            # Security guard: never allow role or is_verified to be modified via profile API
+            if attr not in ['role', 'is_verified']:
+                setattr(profile, attr, value)
+        profile.save()
+
+        return instance
+
+
+# ==============================================================================
+# Authentication Input Serializers
+# ==============================================================================
+
+class UserRegistrationSerializer(serializers.Serializer):
+    """Validates public registration requests."""
+    full_name = serializers.CharField(max_length=150, required=True)
+    email = serializers.EmailField(required=True)
+    mobile_number = serializers.CharField(max_length=15, required=True)
+    password = serializers.CharField(
+        write_only=True,
+        required=True,
+        min_length=6,
+        style={'input_type': 'password'},
+    )
+    confirm_password = serializers.CharField(
+        write_only=True,
+        required=True,
+        style={'input_type': 'password'},
+    )
+
+    def validate_email(self, value):
+        email_clean = value.strip().lower()
+        if User.objects.filter(email__iexact=email_clean).exists():
+            raise serializers.ValidationError("An account with this email address already exists.")
+        return email_clean
+
+    def validate_mobile_number(self, value):
+        phone_clean = value.strip().replace(' ', '').replace('-', '')
+        if UserProfile.objects.filter(phone_number=phone_clean).exists():
+            raise serializers.ValidationError("An account with this mobile number already exists.")
+        return phone_clean
+
+    def validate(self, attrs):
+        if attrs['password'] != attrs['confirm_password']:
+            raise serializers.ValidationError({"confirm_password": "Passwords do not match."})
+
+        # Run Django's built-in password validators
+        try:
+            validate_password(attrs['password'])
+        except DjangoValidationError as err:
+            raise serializers.ValidationError({"password": list(err.messages)})
+
+        return attrs
+
+    def create(self, validated_data):
+        email = validated_data['email']
+        mobile_number = validated_data['mobile_number']
+        password = validated_data['password']
+        full_name = validated_data['full_name'].strip()
+
+        parts = full_name.split(' ', 1)
+        first_name = parts[0]
+        last_name = parts[1] if len(parts) > 1 else ''
+
+        # Unique username derived from email or mobile number
+        username = email.split('@')[0].lower()
+        if User.objects.filter(username=username).exists():
+            username = f"{username}_{mobile_number[-4:]}"
+
+        user = User.objects.create_user(
+            username=username,
+            email=email,
+            password=password,
+            first_name=first_name,
+            last_name=last_name,
+        )
+
+        # Enforce default role as 'customer'
+        UserProfile.objects.create(
+            user=user,
+            phone_number=mobile_number,
+            role='customer',
+            is_verified=False,
+        )
+
+        # Initialize empty shopping cart for the new customer
+        Cart.objects.get_or_create(user=user)
+
+        return user
+
+
+class UserLoginSerializer(serializers.Serializer):
+    """Validates login with email, mobile number, or username."""
+    identifier = serializers.CharField(
+        required=True,
+        help_text="Login identifier: email address, mobile number, or username",
+    )
+    password = serializers.CharField(
+        write_only=True,
+        required=True,
+        style={'input_type': 'password'},
+    )
+
+    def validate(self, attrs):
+        identifier = attrs.get('identifier', '').strip()
+        password = attrs.get('password', '')
+
+        if not identifier or not password:
+            raise serializers.ValidationError("Both login identifier and password are required.")
+
+        user = None
+
+        # 1. Try matching by email
+        user = User.objects.filter(email__iexact=identifier).first()
+
+        # 2. Try matching by phone number via UserProfile
+        if not user:
+            phone_clean = identifier.replace(' ', '').replace('-', '')
+            profile = UserProfile.objects.filter(phone_number=phone_clean).select_related('user').first()
+            if profile:
+                user = profile.user
+
+        # 3. Try matching by username
+        if not user:
+            user = User.objects.filter(username__iexact=identifier).first()
+
+        if not user or not user.check_password(password):
+            raise serializers.ValidationError("Invalid credentials. Please check your credentials and try again.")
+
+        if not user.is_active:
+            raise serializers.ValidationError("This account has been deactivated. Please contact customer support.")
+
+        attrs['user'] = user
+        return attrs
+
+
+class ChangePasswordSerializer(serializers.Serializer):
+    """Validates password change requests for authenticated users."""
+    current_password = serializers.CharField(
+        write_only=True,
+        required=True,
+        style={'input_type': 'password'},
+    )
+    new_password = serializers.CharField(
+        write_only=True,
+        required=True,
+        min_length=6,
+        style={'input_type': 'password'},
+    )
+    confirm_new_password = serializers.CharField(
+        write_only=True,
+        required=True,
+        style={'input_type': 'password'},
+    )
+
+    def __init__(self, *args, **kwargs):
+        self.user = kwargs.pop('user', None)
+        super().__init__(*args, **kwargs)
+
+    def validate_current_password(self, value):
+        if not self.user or not self.user.check_password(value):
+            raise serializers.ValidationError("Current password is incorrect.")
+        return value
+
+    def validate(self, attrs):
+        if attrs['new_password'] != attrs['confirm_new_password']:
+            raise serializers.ValidationError({"confirm_new_password": "New passwords do not match."})
+
+        if attrs['current_password'] == attrs['new_password']:
+            raise serializers.ValidationError({"new_password": "New password cannot be identical to the current password."})
+
+        try:
+            validate_password(attrs['new_password'], user=self.user)
+        except DjangoValidationError as err:
+            raise serializers.ValidationError({"new_password": list(err.messages)})
+
+        return attrs
