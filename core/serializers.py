@@ -428,6 +428,25 @@ class ProductSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({
                     "discount_price": "Discount price must be strictly less than the regular price."
                 })
+
+        # Ensure availability matches active status and stock quantity
+        is_active = attrs.get('is_active')
+        if is_active is None and self.instance:
+            is_active = self.instance.is_active
+        elif is_active is None:
+            is_active = True
+
+        stock_quantity = attrs.get('stock_quantity')
+        if stock_quantity is None and self.instance:
+            stock_quantity = self.instance.stock_quantity
+        elif stock_quantity is None:
+            stock_quantity = 0
+
+        if not is_active or stock_quantity <= 0:
+            attrs['is_available'] = False
+        else:
+            attrs['is_available'] = True
+
         return attrs
 
 

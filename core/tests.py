@@ -1142,13 +1142,45 @@ class ProductAPITests(APITestCase):
         self.assertNotIn('Desi Red Carrot', names_slug)
 
     def test_product_filtering_by_price_range(self):
-        """Test filtering by min_price and max_price."""
-        response = self.client.get('/api/products/?min_price=28&max_price=35')
-        results = response.data.get('results', response.data)
-        names = [p['name'] for p in results]
-        self.assertIn('Organic Agra Potato', names) # 30.00
-        self.assertNotIn('Desi Red Carrot', names)   # 40.00
-        self.assertNotIn('Fresh Palak Spinach', names) # 25.00
+        """Test filtering by min_price and max_price using effective selling price."""
+        # Organic Potato has effective_price = 30.00
+        # Desi Carrot has regular price = 40.00, discount_price = 35.00 -> effective_price = 35.00
+        # Fresh Spinach has regular price = 25.00, discount_price = 20.00 -> effective_price = 20.00
+
+        # Range [28, 32]: captures Potato (30.00), excludes Carrot (35.00) and Spinach (20.00)
+        res1 = self.client.get('/api/products/?min_price=28&max_price=32')
+        results1 = res1.data.get('results', res1.data)
+        names1 = [p['name'] for p in results1]
+        self.assertIn('Organic Agra Potato', names1)
+        self.assertNotIn('Desi Red Carrot', names1)
+        self.assertNotIn('Fresh Palak Spinach', names1)
+
+        # Range [33, 38]: captures Carrot via discounted effective_price 35.00 (not regular 40.00)
+        res2 = self.client.get('/api/products/?min_price=33&max_price=38')
+        results2 = res2.data.get('results', res2.data)
+        names2 = [p['name'] for p in results2]
+        self.assertIn('Desi Red Carrot', names2)
+        self.assertNotIn('Organic Agra Potato', names2)
+
+        # Range [39, 45]: excludes Carrot because its effective price is 35.00 (below 39.00)
+        res3 = self.client.get('/api/products/?min_price=39&max_price=45')
+        results3 = res3.data.get('results', res3.data)
+        names3 = [p['name'] for p in results3]
+        self.assertNotIn('Desi Red Carrot', names3)
+
+    def test_price_filtering_effective_price_discounted_and_non_discounted(self):
+        """Dedicated test verifying price filters accurately respect effective discounted prices."""
+        # Non-discounted product:
+        res_pot = self.client.get('/api/products/?min_price=30.00&max_price=30.00')
+        res_pot_names = [p['name'] for p in res_pot.data.get('results', res_pot.data)]
+        self.assertIn('Organic Agra Potato', res_pot_names)
+
+        # Discounted product:
+        # Carrot has regular price 40, discount 35 -> filtered by effective price 35
+        res_car = self.client.get('/api/products/?min_price=35.00&max_price=35.00')
+        res_car_names = [p['name'] for p in res_car.data.get('results', res_car.data)]
+        self.assertIn('Desi Red Carrot', res_car_names)
+        self.assertNotIn('Organic Agra Potato', res_car_names)
 
     def test_product_filtering_by_availability(self):
         """Test filtering by is_available boolean parameter."""
@@ -1336,5 +1368,108 @@ class ProductAPITests(APITestCase):
         self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.customer_token.key}')
         response = self.client.delete(f'/api/products/{self.prod_carrot.id}/')
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_inactive_product_availability_logic(self):
+        """
+        Audit Point 1: Verify availability logic for inactive products:
+        - Inactive products must never become available automatically.
+        - Replenishing stock on inactive products keeps is_available=False.
+        - Deactivating an active product sets is_available=False.
+        - Activating an inactive product with stock sets is_available=True.
+        """
+        # 1. Inactive product created with stock remains is_available=False
+        inactive_prod = Product.objects.create(
+            category=self.cat_root,
+            name="Audit Inactive Veg",
+            price=Decimal('50.00'),
+            stock_quantity=30,
+            is_active=False,
+        )
+        self.assertFalse(inactive_prod.is_available)
+
+        # 2. Replenishing stock on inactive product via API keeps is_available=False
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        patch_res = self.client.patch(
+            f'/api/products/{inactive_prod.id}/',
+            {"stock_quantity": 100},
+        )
+        self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
+        inactive_prod.refresh_from_db()
+        self.assertEqual(inactive_prod.stock_quantity, 100)
+        self.assertFalse(inactive_prod.is_available)
+
+        # 3. Dedicated stock endpoint replenishing inactive product keeps is_available=False
+        stock_res = self.client.post(
+            f'/api/products/{inactive_prod.id}/stock/',
+            {"stock_quantity": 150},
+        )
+        self.assertEqual(stock_res.status_code, status.HTTP_200_OK)
+        inactive_prod.refresh_from_db()
+        self.assertEqual(inactive_prod.stock_quantity, 150)
+        self.assertFalse(inactive_prod.is_available)
+
+        # 4. Deactivating an active product with stock immediately sets is_available=False
+        self.assertTrue(self.prod_carrot.is_available)
+        self.assertTrue(self.prod_carrot.is_active)
+        deact_res = self.client.patch(
+            f'/api/products/{self.prod_carrot.id}/',
+            {"is_active": False},
+        )
+        self.assertEqual(deact_res.status_code, status.HTTP_200_OK)
+        self.prod_carrot.refresh_from_db()
+        self.assertFalse(self.prod_carrot.is_active)
+        self.assertFalse(self.prod_carrot.is_available)
+
+        # 5. Reactivating product with positive stock restores is_available=True
+        react_res = self.client.patch(
+            f'/api/products/{self.prod_carrot.id}/',
+            {"is_active": True},
+        )
+        self.assertEqual(react_res.status_code, status.HTTP_200_OK)
+        self.prod_carrot.refresh_from_db()
+        self.assertTrue(self.prod_carrot.is_active)
+        self.assertTrue(self.prod_carrot.is_available)
+
+    def test_security_customer_cannot_modify_price_stock_or_availability(self):
+        """
+        Audit Point 3: Verify security rules:
+        - Customer cannot modify product prices, stock, or availability.
+        - Inactive products remain hidden from customers.
+        """
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.customer_token.key}')
+
+        # 1. Reject PATCH price, stock, and availability
+        malicious_payload = {
+            "price": "1.00",
+            "stock_quantity": 9999,
+            "is_available": True,
+        }
+        res_patch = self.client.patch(f'/api/products/{self.prod_carrot.id}/', malicious_payload)
+        self.assertEqual(res_patch.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Verify DB unpolluted
+        self.prod_carrot.refresh_from_db()
+        self.assertEqual(self.prod_carrot.price, Decimal('40.00'))
+        self.assertEqual(self.prod_carrot.stock_quantity, 50)
+
+        # 2. Reject PUT
+        res_put = self.client.put(f'/api/products/{self.prod_carrot.id}/', malicious_payload)
+        self.assertEqual(res_put.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 3. Reject dedicated stock endpoint
+        res_stock = self.client.post(f'/api/products/{self.prod_carrot.id}/stock/', {"stock_quantity": 1})
+        self.assertEqual(res_stock.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 4. Inactive products hidden from customer list
+        list_res = self.client.get('/api/products/?include_inactive=true')
+        self.assertEqual(list_res.status_code, status.HTTP_200_OK)
+        results = list_res.data.get('results', list_res.data)
+        names = [p['name'] for p in results]
+        self.assertNotIn(self.prod_inactive.name, names)
+
+        # 5. Inactive product details return 404 to customer
+        detail_res = self.client.get(f'/api/products/{self.prod_inactive.id}/')
+        self.assertEqual(detail_res.status_code, status.HTTP_404_NOT_FOUND)
+
 
 

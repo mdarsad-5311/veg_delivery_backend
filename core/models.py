@@ -282,9 +282,11 @@ class Product(models.Model):
             self.sku = f"VEG-{prefix}-{unique_suffix}"
 
         # Stock and availability auto-synchronization
-        if self.stock_quantity <= 0:
+        # Inactive products or zero-stock products must never be available.
+        # Products become available on replenishment only if is_active is True.
+        if not self.is_active or self.stock_quantity <= 0:
             self.is_available = False
-        elif self.is_active:
+        else:
             self.is_available = True
 
         super().save(*args, **kwargs)

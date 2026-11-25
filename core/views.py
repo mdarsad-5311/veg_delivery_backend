@@ -338,6 +338,19 @@ class ProductListCreateAPIView(APIView):
         else:
             qs = Product.objects.filter(is_active=True).select_related('category')
 
+        # Annotate with effective_price (discounted selling price) for filtering & ordering
+        effective_price_expr = models.Case(
+            models.When(
+                discount_price__isnull=False,
+                discount_price__gt=Decimal('0.00'),
+                discount_price__lt=models.F('price'),
+                then=models.F('discount_price'),
+            ),
+            default=models.F('price'),
+            output_field=models.DecimalField(max_digits=10, decimal_places=2),
+        )
+        qs = qs.annotate(annotated_effective_price=effective_price_expr)
+
         # 1. Search (partial, case-insensitive match on name or description)
         search_query = request.query_params.get('search', '').strip()
         if search_query:
@@ -353,18 +366,18 @@ class ProductListCreateAPIView(APIView):
             else:
                 qs = qs.filter(category__slug__iexact=category_param)
 
-        # 3. Price range filters
+        # 3. Price range filters (uses effective_price - discounted selling price)
         min_price = request.query_params.get('min_price', '').strip()
         if min_price:
             try:
-                qs = qs.filter(price__gte=Decimal(min_price))
+                qs = qs.filter(annotated_effective_price__gte=Decimal(min_price))
             except (ValueError, ArithmeticError):
                 pass
 
         max_price = request.query_params.get('max_price', '').strip()
         if max_price:
             try:
-                qs = qs.filter(price__lte=Decimal(max_price))
+                qs = qs.filter(annotated_effective_price__lte=Decimal(max_price))
             except (ValueError, ArithmeticError):
                 pass
 
@@ -377,13 +390,15 @@ class ProductListCreateAPIView(APIView):
 
         # 5. Ordering
         ordering = request.query_params.get('ordering', '').strip()
-        valid_orderings = [
-            'price', '-price',
+        if ordering == 'price':
+            qs = qs.order_by('annotated_effective_price', 'id')
+        elif ordering == '-price':
+            qs = qs.order_by('-annotated_effective_price', '-id')
+        elif ordering in [
             'name', '-name',
             'created_at', '-created_at',
             'stock_quantity', '-stock_quantity',
-        ]
-        if ordering in valid_orderings:
+        ]:
             qs = qs.order_by(ordering)
         else:
             qs = qs.order_by('-created_at')
