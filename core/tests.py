@@ -2,6 +2,7 @@
 Unit Tests for FreshVeg Database Models, Constraints, and Authentication APIs.
 """
 
+import os
 from decimal import Decimal
 from datetime import time, date
 from django.test import TestCase
@@ -11,6 +12,7 @@ from django.db import IntegrityError
 from rest_framework.test import APITestCase
 from rest_framework import status
 from rest_framework.authtoken.models import Token
+from django.core.files.uploadedfile import SimpleUploadedFile
 from .models import (
     UserProfile,
     Category,
@@ -566,3 +568,271 @@ class AuthenticationAPITests(APITestCase):
         self.assertTrue(is_admin.has_permission(req_admin, None))
         self.assertFalse(is_customer.has_permission(req_admin, None))
         self.assertFalse(is_delivery.has_permission(req_customer, None))
+
+
+# ==============================================================================
+# Category API Tests (Step 4)
+# ==============================================================================
+
+class CategoryAPITests(APITestCase):
+    """
+    Test suite for Category CRUD REST APIs, admin authorization,
+    public catalog endpoints, duplicate validations, and image handling.
+    """
+
+    # 1x1 valid GIF image for testing ImageField uploads
+    TEST_IMAGE_BYTES = (
+        b'\x47\x49\x46\x38\x39\x61\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff'
+        b'\x00\x00\x00\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00'
+        b'\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b'
+    )
+
+    def setUp(self):
+        # 1. Admin User & Token
+        self.admin_user = User.objects.create_user(
+            username='cat_admin',
+            email='cat_admin@freshveg.com',
+            password='AdminPassword123!',
+            first_name='Category',
+            last_name='Admin',
+            is_staff=True,
+        )
+        UserProfile.objects.create(
+            user=self.admin_user,
+            phone_number='9876540001',
+            role='admin',
+            is_verified=True,
+        )
+        self.admin_token = Token.objects.create(user=self.admin_user)
+
+        # 2. Customer User & Token
+        self.customer_user = User.objects.create_user(
+            username='cat_customer',
+            email='cat_customer@freshveg.com',
+            password='CustomerPassword123!',
+            first_name='Category',
+            last_name='Customer',
+        )
+        UserProfile.objects.create(
+            user=self.customer_user,
+            phone_number='9876540002',
+            role='customer',
+            is_verified=True,
+        )
+        self.customer_token = Token.objects.create(user=self.customer_user)
+
+        # 3. Existing Categories
+        self.active_category = Category.objects.create(
+            name='Fresh Greens & Herbs',
+            slug='fresh-greens-herbs',
+            description='Fresh daily harvested green leafy vegetables.',
+            is_active=True,
+        )
+        self.inactive_category = Category.objects.create(
+            name='Winter Special Berries',
+            slug='winter-special-berries',
+            description='Seasonal berries available in winter months.',
+            is_active=False,
+        )
+
+    # 1. List Categories Tests
+    def test_list_categories_public_returns_only_active(self):
+        """Test public GET /api/categories/ returns HTTP 200 with only active categories."""
+        response = self.client.get('/api/categories/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        names = [cat['name'] for cat in response.data]
+        self.assertIn('Fresh Greens & Herbs', names)
+        self.assertNotIn('Winter Special Berries', names)
+
+    def test_list_categories_admin_can_include_inactive(self):
+        """Test admin GET /api/categories/?include_inactive=true returns all categories."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        response = self.client.get('/api/categories/?include_inactive=true')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        names = [cat['name'] for cat in response.data]
+        self.assertIn('Fresh Greens & Herbs', names)
+        self.assertIn('Winter Special Berries', names)
+
+    def test_list_categories_customer_cannot_include_inactive(self):
+        """Test non-admin customer is restricted from seeing inactive categories."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.customer_token.key}')
+        response = self.client.get('/api/categories/?include_inactive=true')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        names = [cat['name'] for cat in response.data]
+        self.assertIn('Fresh Greens & Herbs', names)
+        self.assertNotIn('Winter Special Berries', names)
+
+    # 2. Retrieve Category Tests
+    def test_retrieve_active_category_public(self):
+        """Test public retrieval of an active category by ID."""
+        response = self.client.get(f'/api/categories/{self.active_category.id}/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['id'], self.active_category.id)
+        self.assertEqual(response.data['name'], 'Fresh Greens & Herbs')
+        self.assertEqual(response.data['slug'], 'fresh-greens-herbs')
+        self.assertEqual(response.data['is_active'], True)
+        self.assertIn('products_count', response.data)
+
+    def test_retrieve_inactive_category_public_returns_404(self):
+        """Test unauthenticated user cannot view inactive category details."""
+        response = self.client.get(f'/api/categories/{self.inactive_category.id}/')
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_retrieve_inactive_category_admin_succeeds(self):
+        """Test admin user can view inactive category details."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        response = self.client.get(f'/api/categories/{self.inactive_category.id}/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['id'], self.inactive_category.id)
+
+    def test_retrieve_nonexistent_category_returns_404(self):
+        """Test 404 response for nonexistent category ID."""
+        response = self.client.get('/api/categories/999999/')
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    # 3. Create Category Tests
+    def test_create_category_admin_success(self):
+        """Test admin can successfully create a new category."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        payload = {
+            "name": "Exotic Mushrooms",
+            "description": "Portobello, Shiitake, and Button mushrooms.",
+            "is_active": True,
+        }
+        response = self.client.post('/api/categories/', payload)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertIn('category', response.data)
+        self.assertEqual(response.data['category']['name'], 'Exotic Mushrooms')
+        self.assertEqual(response.data['category']['slug'], 'exotic-mushrooms')
+        self.assertTrue(Category.objects.filter(name='Exotic Mushrooms').exists())
+
+    def test_create_category_unauthenticated_rejected(self):
+        """Test unauthenticated request cannot create category."""
+        payload = {"name": "Unauthorized Veg"}
+        response = self.client.post('/api/categories/', payload)
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_create_category_customer_rejected(self):
+        """Test regular customer cannot create category (403 Forbidden)."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.customer_token.key}')
+        payload = {"name": "Customer Created Category"}
+        response = self.client.post('/api/categories/', payload)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_create_category_duplicate_name_rejected(self):
+        """Test duplicate category name returns 400 validation error."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        payload = {
+            "name": "fresh greens & herbs",  # Case-insensitive duplicate
+            "description": "Duplicate category test",
+        }
+        response = self.client.post('/api/categories/', payload)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('name', response.data)
+
+    def test_create_category_with_image_upload(self):
+        """Test category creation with image multipart/form-data upload."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        image_file = SimpleUploadedFile(
+            name='tomatoes.gif',
+            content=self.TEST_IMAGE_BYTES,
+            content_type='image/gif',
+        )
+        payload = {
+            "name": "Farm Fresh Tomatoes",
+            "description": "Ripe organic tomatoes.",
+            "image": image_file,
+            "is_active": True,
+        }
+        response = self.client.post('/api/categories/', payload, format='multipart')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        cat = Category.objects.get(name='Farm Fresh Tomatoes')
+        self.assertTrue(cat.image)
+        # Clean up created file
+        if cat.image and hasattr(cat.image, 'path') and os.path.exists(cat.image.path):
+            os.remove(cat.image.path)
+
+    # 4. Update Category Tests
+    def test_full_update_category_put_admin(self):
+        """Test admin can fully update category via PUT."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        payload = {
+            "name": "Organic Greens & Fresh Herbs",
+            "description": "Updated detailed description.",
+            "is_active": True,
+        }
+        response = self.client.put(f'/api/categories/{self.active_category.id}/', payload)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.active_category.refresh_from_db()
+        self.assertEqual(self.active_category.name, 'Organic Greens & Fresh Herbs')
+        self.assertEqual(self.active_category.description, 'Updated detailed description.')
+
+    def test_partial_update_category_patch_admin(self):
+        """Test admin can partially update category via PATCH."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        payload = {"description": "Partially updated leaf greens description."}
+        response = self.client.patch(f'/api/categories/{self.active_category.id}/', payload)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.active_category.refresh_from_db()
+        self.assertEqual(self.active_category.description, "Partially updated leaf greens description.")
+        self.assertEqual(self.active_category.name, 'Fresh Greens & Herbs')
+
+    def test_update_category_customer_rejected(self):
+        """Test non-admin customer cannot update category."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.customer_token.key}')
+        payload = {"name": "Hacked Category"}
+        response = self.client.patch(f'/api/categories/{self.active_category.id}/', payload)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_update_category_duplicate_name_rejected(self):
+        """Test updating category name to another existing category's name fails."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        payload = {"name": "Winter Special Berries"}  # Matches self.inactive_category
+        response = self.client.patch(f'/api/categories/{self.active_category.id}/', payload)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('name', response.data)
+
+    def test_update_category_same_name_allowed(self):
+        """Test updating category with its own current name succeeds."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        payload = {"name": "Fresh Greens & Herbs", "description": "Same name update."}
+        response = self.client.patch(f'/api/categories/{self.active_category.id}/', payload)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    # 5. Delete Category Tests
+    def test_delete_category_admin_success(self):
+        """Test admin can delete an unlinked category."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        category_to_del = Category.objects.create(name='Temporary Category')
+        cat_id = category_to_del.id
+
+        response = self.client.delete(f'/api/categories/{cat_id}/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(Category.objects.filter(id=cat_id).exists())
+
+    def test_delete_category_customer_rejected(self):
+        """Test customer cannot delete category."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.customer_token.key}')
+        response = self.client.delete(f'/api/categories/{self.active_category.id}/')
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_delete_category_with_associated_products_protected(self):
+        """Test deleting category with linked products is prevented by ProtectedError."""
+        # Attach a product to self.active_category
+        Product.objects.create(
+            category=self.active_category,
+            name='Fresh Coriander',
+            slug='fresh-coriander',
+            sku='CORIANDER-001',
+            price=Decimal('15.00'),
+            unit='bunch',
+            stock_quantity=50,
+        )
+
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        response = self.client.delete(f'/api/categories/{self.active_category.id}/')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('error', response.data)
+        # Category still exists
+        self.assertTrue(Category.objects.filter(id=self.active_category.id).exists())
+

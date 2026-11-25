@@ -6,7 +6,7 @@ from rest_framework import serializers
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
-from .models import UserProfile, Cart
+from .models import UserProfile, Cart, Category
 
 
 # ==============================================================================
@@ -282,3 +282,46 @@ class ChangePasswordSerializer(serializers.Serializer):
             raise serializers.ValidationError({"new_password": list(err.messages)})
 
         return attrs
+
+
+# ==============================================================================
+# Category Serializer (Step 4)
+# ==============================================================================
+
+class CategorySerializer(serializers.ModelSerializer):
+    """
+    Serializer for Category model supporting CRUD operations, image uploads,
+    and hierarchy tracking.
+    """
+    products_count = serializers.SerializerMethodField(read_only=True)
+
+    class Meta:
+        model = Category
+        fields = [
+            'id',
+            'name',
+            'slug',
+            'description',
+            'image',
+            'parent',
+            'is_active',
+            'products_count',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = ['id', 'slug', 'products_count', 'created_at', 'updated_at']
+
+    def get_products_count(self, obj):
+        return obj.products.count() if hasattr(obj, 'products') else 0
+
+    def validate_name(self, value):
+        name_clean = value.strip()
+        if not name_clean:
+            raise serializers.ValidationError("Category name cannot be blank.")
+        qs = Category.objects.filter(name__iexact=name_clean)
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("A category with this name already exists.")
+        return name_clean
+

@@ -9,6 +9,7 @@ from django.db import models
 from django.contrib.auth.models import User
 from django.core.validators import MinValueValidator
 from django.core.exceptions import ValidationError
+from django.utils.text import slugify
 
 
 # ==============================================================================
@@ -88,8 +89,8 @@ class Category(models.Model):
     """
     Vegetable and fruit catalog category. Supports hierarchical subcategories.
     """
-    name = models.CharField(max_length=100)
-    slug = models.SlugField(max_length=120, unique=True, db_index=True)
+    name = models.CharField(max_length=150, unique=True)
+    slug = models.SlugField(max_length=180, unique=True, blank=True, db_index=True)
     description = models.TextField(blank=True, null=True)
     image = models.ImageField(upload_to='categories/', blank=True, null=True)
     parent = models.ForeignKey(
@@ -108,6 +109,17 @@ class Category(models.Model):
         verbose_name = 'Category'
         verbose_name_plural = 'Categories'
         ordering = ['name']
+
+    def save(self, *args, **kwargs):
+        if not self.slug and self.name:
+            base_slug = slugify(self.name)
+            slug = base_slug
+            counter = 1
+            while Category.objects.filter(slug=slug).exclude(pk=self.pk).exists():
+                slug = f"{base_slug}-{counter}"
+                counter += 1
+            self.slug = slug
+        super().save(*args, **kwargs)
 
     def __str__(self):
         if self.parent:
