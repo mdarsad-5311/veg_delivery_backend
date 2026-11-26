@@ -413,7 +413,19 @@ class Cart(models.Model):
 
     @property
     def subtotal(self):
-        return sum(item.item_total for item in self.items.all())
+        return sum((item.item_total for item in self.items.all()), Decimal('0.00'))
+
+    @property
+    def delivery_charge(self):
+        return Decimal('0.00')
+
+    @property
+    def discount(self):
+        return Decimal('0.00')
+
+    @property
+    def final_total(self):
+        return max(Decimal('0.00'), self.subtotal + self.delivery_charge - self.discount)
 
     def __str__(self):
         return f"Cart of {self.user.username}"

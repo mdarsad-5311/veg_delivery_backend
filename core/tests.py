@@ -1806,5 +1806,397 @@ class AddressAPITests(APITestCase):
         self.assertEqual(response.data['id'], self.addr1_u1.id)
 
 
+# ==============================================================================
+# 7. Cart API Tests (Step 7)
+# ==============================================================================
+
+class CartAPITests(APITestCase):
+    """
+    Comprehensive test suite for FreshVeg Cart APIs:
+    - Add to Cart with inventory validation and duplicate product incrementing
+    - View Cart with item subtotals, effective price discounts, and final totals
+    - Update Cart Item quantities and stock limits
+    - Remove Cart Items and Clear Cart
+    - User cart data isolation and unauthenticated security enforcement
+    """
+
+    def setUp(self):
+        # Users & Auth Tokens
+        self.user1 = User.objects.create_user(
+            username='cart_user_1',
+            email='cart1@freshveg.com',
+            password='Password123!',
+        )
+        self.profile1 = UserProfile.objects.create(
+            user=self.user1,
+            phone_number='9876543201',
+            role='customer',
+        )
+        self.token1 = Token.objects.create(user=self.user1)
+
+        self.user2 = User.objects.create_user(
+            username='cart_user_2',
+            email='cart2@freshveg.com',
+            password='Password123!',
+        )
+        self.profile2 = UserProfile.objects.create(
+            user=self.user2,
+            phone_number='9876543202',
+            role='customer',
+        )
+        self.token2 = Token.objects.create(user=self.user2)
+
+        # Category
+        self.category = Category.objects.create(
+            name='Fresh Daily Vegetables',
+            slug='fresh-daily-vegetables',
+            is_active=True,
+        )
+
+        # Products
+        self.prod_tomato = Product.objects.create(
+            category=self.category,
+            name='Fresh Red Tomato',
+            slug='fresh-red-tomato',
+            sku='VEG-TOMATO-C01',
+            price=Decimal('40.00'),
+            discount_price=Decimal('35.00'),  # Discounted: effective_price = 35.00
+            unit='kg',
+            stock_quantity=20,
+            is_available=True,
+            is_active=True,
+        )
+        self.prod_onion = Product.objects.create(
+            category=self.category,
+            name='Nashik Red Onion',
+            slug='nashik-red-onion',
+            sku='VEG-ONION-C01',
+            price=Decimal('50.00'),
+            discount_price=None,  # Regular price: effective_price = 50.00
+            unit='kg',
+            stock_quantity=5,  # Limited stock
+            is_available=True,
+            is_active=True,
+        )
+        self.prod_spinach_oos = Product.objects.create(
+            category=self.category,
+            name='Organic Spinach',
+            slug='organic-spinach',
+            sku='VEG-SPINACH-C01',
+            price=Decimal('25.00'),
+            unit='bunch',
+            stock_quantity=0,  # Out of stock
+            is_available=False,
+            is_active=True,
+        )
+        self.prod_inactive = Product.objects.create(
+            category=self.category,
+            name='Discontinued Herb',
+            slug='discontinued-herb',
+            sku='VEG-HERB-C01',
+            price=Decimal('60.00'),
+            unit='piece',
+            stock_quantity=10,
+            is_available=False,
+            is_active=False,
+        )
+
+    # 1. Unauthenticated Security Tests
+    def test_unauthenticated_cart_access_rejected(self):
+        """Test all cart endpoints reject unauthenticated requests with 401."""
+        endpoints = [
+            ('get', '/api/cart/', None),
+            ('post', '/api/cart/add/', {'product_id': self.prod_tomato.id, 'quantity': 1}),
+            ('patch', '/api/cart/update/', {'item_id': 1, 'quantity': 2}),
+            ('delete', '/api/cart/remove/1/', None),
+            ('delete', '/api/cart/clear/', None),
+        ]
+        for method, url, data in endpoints:
+            client_method = getattr(self.client, method)
+            response = client_method(url, data=data) if data else client_method(url)
+            self.assertEqual(
+                response.status_code,
+                status.HTTP_401_UNAUTHORIZED,
+                f"Failed for {method.upper()} {url}",
+            )
+
+    # 2. Add to Cart Tests
+    def test_add_to_cart_success(self):
+        """Test adding a product to cart creates a cart item with correct prices."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        payload = {
+            "product_id": self.prod_tomato.id,
+            "quantity": 2,
+        }
+        response = self.client.post('/api/cart/add/', payload)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertIn('item', response.data)
+        self.assertIn('cart', response.data)
+
+        item = response.data['item']
+        self.assertEqual(item['product_id'], self.prod_tomato.id)
+        self.assertEqual(item['product_name'], 'Fresh Red Tomato')
+        self.assertEqual(item['quantity'], 2)
+        self.assertEqual(item['effective_price'], '35.00')
+        self.assertEqual(item['item_subtotal'], '70.00')
+
+        cart = response.data['cart']
+        self.assertEqual(cart['total_items'], 2)
+        self.assertEqual(cart['cart_subtotal'], '70.00')
+        self.assertEqual(cart['final_total'], '70.00')
+
+    def test_add_same_product_increments_quantity(self):
+        """Test adding an already existing product increases its quantity instead of creating duplicates."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+
+        # First add
+        res1 = self.client.post('/api/cart/add/', {"product_id": self.prod_tomato.id, "quantity": 2})
+        self.assertEqual(res1.status_code, status.HTTP_201_CREATED)
+
+        # Second add of same product
+        res2 = self.client.post('/api/cart/add/', {"product_id": self.prod_tomato.id, "quantity": 3})
+        self.assertEqual(res2.status_code, status.HTTP_200_OK)
+
+        item = res2.data['item']
+        self.assertEqual(item['quantity'], 5)
+        self.assertEqual(item['item_subtotal'], '175.00')  # 5 * 35.00
+
+        # Verify only 1 line item exists in the user's cart
+        cart = Cart.objects.get(user=self.user1)
+        self.assertEqual(cart.items.count(), 1)
+        self.assertEqual(cart.items.first().quantity, 5)
+
+    def test_add_to_cart_exceeding_stock_rejected(self):
+        """Test cannot add quantity exceeding product's available stock."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+
+        # prod_onion has stock 5. Requesting 6 must fail.
+        res = self.client.post('/api/cart/add/', {"product_id": self.prod_onion.id, "quantity": 6})
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('quantity', res.data)
+
+        # Add 4 onions (valid)
+        res_ok = self.client.post('/api/cart/add/', {"product_id": self.prod_onion.id, "quantity": 4})
+        self.assertEqual(res_ok.status_code, status.HTTP_201_CREATED)
+
+        # Attempt to add 2 more (4 + 2 = 6 > 5)
+        res_overflow = self.client.post('/api/cart/add/', {"product_id": self.prod_onion.id, "quantity": 2})
+        self.assertEqual(res_overflow.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('quantity', res_overflow.data)
+
+    def test_add_out_of_stock_product_rejected(self):
+        """Test adding out-of-stock product returns 400."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        res = self.client.post('/api/cart/add/', {"product_id": self.prod_spinach_oos.id, "quantity": 1})
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_add_inactive_product_rejected(self):
+        """Test adding inactive product returns 400."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        res = self.client.post('/api/cart/add/', {"product_id": self.prod_inactive.id, "quantity": 1})
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_add_nonexistent_product_rejected(self):
+        """Test adding non-existent product ID returns 400."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        res = self.client.post('/api/cart/add/', {"product_id": 99999, "quantity": 1})
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('product_id', res.data)
+
+    def test_add_invalid_quantity_rejected(self):
+        """Test adding non-positive quantities (0 or negative) returns 400."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        res_zero = self.client.post('/api/cart/add/', {"product_id": self.prod_tomato.id, "quantity": 0})
+        self.assertEqual(res_zero.status_code, status.HTTP_400_BAD_REQUEST)
+
+        res_neg = self.client.post('/api/cart/add/', {"product_id": self.prod_tomato.id, "quantity": -2})
+        self.assertEqual(res_neg.status_code, status.HTTP_400_BAD_REQUEST)
+
+    # 3. View Cart Tests
+    def test_view_cart_with_items_and_calculations(self):
+        """Test GET /api/cart/ returns complete breakdown, line items, and accurate totals."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+
+        # Add 2 tomatoes (2 * 35.00 = 70.00) and 3 onions (3 * 50.00 = 150.00)
+        self.client.post('/api/cart/add/', {"product_id": self.prod_tomato.id, "quantity": 2})
+        self.client.post('/api/cart/add/', {"product_id": self.prod_onion.id, "quantity": 3})
+
+        response = self.client.get('/api/cart/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['total_items'], 5)
+        self.assertEqual(Decimal(response.data['cart_subtotal']), Decimal('220.00'))
+        self.assertEqual(Decimal(response.data['subtotal']), Decimal('220.00'))
+        self.assertEqual(Decimal(response.data['delivery_charge']), Decimal('0.00'))
+        self.assertEqual(Decimal(response.data['discount']), Decimal('0.00'))
+        self.assertEqual(Decimal(response.data['final_total']), Decimal('220.00'))
+
+        items = response.data['items']
+        self.assertEqual(len(items), 2)
+        product_names = [i['product_name'] for i in items]
+        self.assertIn('Fresh Red Tomato', product_names)
+        self.assertIn('Nashik Red Onion', product_names)
+
+    def test_view_empty_cart(self):
+        """Test GET /api/cart/ for a new user with empty cart returns zero counts and 0.00 totals."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token2.key}')
+        response = self.client.get('/api/cart/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['total_items'], 0)
+        self.assertEqual(Decimal(response.data['cart_subtotal']), Decimal('0.00'))
+        self.assertEqual(Decimal(response.data['final_total']), Decimal('0.00'))
+        self.assertEqual(len(response.data['items']), 0)
+
+    # 4. Update Cart Item Tests
+    def test_update_cart_item_quantity_success(self):
+        """Test PATCH /api/cart/update/ updates quantity and recalculates totals."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        add_res = self.client.post('/api/cart/add/', {"product_id": self.prod_tomato.id, "quantity": 2})
+        item_id = add_res.data['item']['id']
+
+        # Update quantity to 4
+        patch_res = self.client.patch('/api/cart/update/', {"item_id": item_id, "quantity": 4})
+        self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(patch_res.data['item']['quantity'], 4)
+        self.assertEqual(patch_res.data['item']['item_subtotal'], '140.00')  # 4 * 35.00
+        self.assertEqual(patch_res.data['cart']['cart_subtotal'], '140.00')
+
+    def test_update_cart_item_url_param_success(self):
+        """Test PATCH /api/cart/update/{item_id}/ works using URL parameter."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        add_res = self.client.post('/api/cart/add/', {"product_id": self.prod_tomato.id, "quantity": 1})
+        item_id = add_res.data['item']['id']
+
+        patch_res = self.client.patch(f'/api/cart/update/{item_id}/', {"quantity": 3})
+        self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(patch_res.data['item']['quantity'], 3)
+        self.assertEqual(patch_res.data['item']['item_subtotal'], '105.00')
+
+    def test_update_cart_item_exceeding_stock_rejected(self):
+        """Test updating quantity beyond available stock returns 400."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        add_res = self.client.post('/api/cart/add/', {"product_id": self.prod_onion.id, "quantity": 2})
+        item_id = add_res.data['item']['id']
+
+        # prod_onion has stock 5. Updating to 6 must fail.
+        patch_res = self.client.patch('/api/cart/update/', {"item_id": item_id, "quantity": 6})
+        self.assertEqual(patch_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('quantity', patch_res.data)
+
+    def test_update_cart_item_invalid_quantity_rejected(self):
+        """Test updating quantity to 0 or negative returns 400."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        add_res = self.client.post('/api/cart/add/', {"product_id": self.prod_tomato.id, "quantity": 2})
+        item_id = add_res.data['item']['id']
+
+        res_zero = self.client.patch('/api/cart/update/', {"item_id": item_id, "quantity": 0})
+        self.assertEqual(res_zero.status_code, status.HTTP_400_BAD_REQUEST)
+
+        res_neg = self.client.patch('/api/cart/update/', {"item_id": item_id, "quantity": -3})
+        self.assertEqual(res_neg.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_update_cart_item_cross_user_forbidden(self):
+        """Test User 2 cannot update cart items belonging to User 1 (403 Forbidden)."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        add_res = self.client.post('/api/cart/add/', {"product_id": self.prod_tomato.id, "quantity": 2})
+        u1_item_id = add_res.data['item']['id']
+
+        # User 2 attempts to modify User 1's cart item
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token2.key}')
+        patch_res = self.client.patch('/api/cart/update/', {"item_id": u1_item_id, "quantity": 5})
+        self.assertEqual(patch_res.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_update_nonexistent_cart_item_returns_404(self):
+        """Test updating a non-existent cart item ID returns 404."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        res = self.client.patch('/api/cart/update/', {"item_id": 99999, "quantity": 2})
+        self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)
+
+    # 5. Remove Cart Item Tests
+    def test_remove_cart_item_success(self):
+        """Test DELETE /api/cart/remove/{item_id}/ removes item and updates cart."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        add1 = self.client.post('/api/cart/add/', {"product_id": self.prod_tomato.id, "quantity": 2})
+        add2 = self.client.post('/api/cart/add/', {"product_id": self.prod_onion.id, "quantity": 1})
+        tomato_item_id = add1.data['item']['id']
+
+        # Delete tomato item
+        del_res = self.client.delete(f'/api/cart/remove/{tomato_item_id}/')
+        self.assertEqual(del_res.status_code, status.HTTP_200_OK)
+        self.assertFalse(CartItem.objects.filter(id=tomato_item_id).exists())
+
+        # Cart now has only onion
+        self.assertEqual(del_res.data['cart']['total_items'], 1)
+        self.assertEqual(Decimal(del_res.data['cart']['cart_subtotal']), Decimal('50.00'))
+
+    def test_remove_cart_item_cross_user_forbidden(self):
+        """Test User 2 cannot delete cart items belonging to User 1 (403 Forbidden)."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        add_res = self.client.post('/api/cart/add/', {"product_id": self.prod_tomato.id, "quantity": 2})
+        u1_item_id = add_res.data['item']['id']
+
+        # User 2 attempts to delete User 1's cart item
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token2.key}')
+        del_res = self.client.delete(f'/api/cart/remove/{u1_item_id}/')
+        self.assertEqual(del_res.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertTrue(CartItem.objects.filter(id=u1_item_id).exists())
+
+    def test_remove_nonexistent_cart_item_returns_404(self):
+        """Test deleting non-existent cart item ID returns 404."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        res = self.client.delete('/api/cart/remove/99999/')
+        self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)
+
+    # 6. Clear Cart Tests
+    def test_clear_cart_success(self):
+        """Test DELETE /api/cart/clear/ deletes all items from cart and resets totals."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        self.client.post('/api/cart/add/', {"product_id": self.prod_tomato.id, "quantity": 2})
+        self.client.post('/api/cart/add/', {"product_id": self.prod_onion.id, "quantity": 1})
+
+        clear_res = self.client.delete('/api/cart/clear/')
+        self.assertEqual(clear_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(clear_res.data['deleted_items'], 2)
+        self.assertEqual(clear_res.data['cart']['total_items'], 0)
+        self.assertEqual(Decimal(clear_res.data['cart']['cart_subtotal']), Decimal('0.00'))
+        self.assertEqual(Decimal(clear_res.data['cart']['final_total']), Decimal('0.00'))
+
+        # Verify DB is empty for this user's cart
+        cart = Cart.objects.get(user=self.user1)
+        self.assertEqual(cart.items.count(), 0)
+
+    # 7. User Cart Isolation Tests
+    def test_user_cart_data_isolation(self):
+        """Test complete data isolation between carts of different users."""
+        # User 1 adds tomato
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        self.client.post('/api/cart/add/', {"product_id": self.prod_tomato.id, "quantity": 2})
+
+        # User 2 adds onion
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token2.key}')
+        self.client.post('/api/cart/add/', {"product_id": self.prod_onion.id, "quantity": 3})
+
+        # User 1 views cart: only tomato
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        res1 = self.client.get('/api/cart/')
+        self.assertEqual(res1.data['total_items'], 2)
+        self.assertEqual(len(res1.data['items']), 1)
+        self.assertEqual(res1.data['items'][0]['product_name'], 'Fresh Red Tomato')
+
+        # User 2 views cart: only onion
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token2.key}')
+        res2 = self.client.get('/api/cart/')
+        self.assertEqual(res2.data['total_items'], 3)
+        self.assertEqual(len(res2.data['items']), 1)
+        self.assertEqual(res2.data['items'][0]['product_name'], 'Nashik Red Onion')
+
+        # User 2 clears cart: User 1's cart remains completely untouched
+        self.client.delete('/api/cart/clear/')
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        res1_after = self.client.get('/api/cart/')
+        self.assertEqual(res1_after.data['total_items'], 2)
+        self.assertEqual(res1_after.data['items'][0]['product_name'], 'Fresh Red Tomato')
+
+
+
 
 

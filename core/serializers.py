@@ -7,7 +7,7 @@ from rest_framework import serializers
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
-from .models import UserProfile, Cart, Category, Product, Address
+from .models import UserProfile, Cart, CartItem, Category, Product, Address
 
 
 # ==============================================================================
@@ -535,6 +535,223 @@ class AddressSerializer(serializers.ModelSerializer):
             validated_data['is_default'] = True
 
         return super().create(validated_data)
+
+
+# ==============================================================================
+# Cart Serializers (Step 7)
+# ==============================================================================
+
+class CartItemSerializer(serializers.ModelSerializer):
+    """
+    Serializer for individual items in the customer's shopping cart.
+    Provides complete product metadata and item subtotals.
+    """
+    product_id = serializers.IntegerField(source='product.id', read_only=True)
+    product_name = serializers.CharField(source='product.name', read_only=True)
+    product_slug = serializers.CharField(source='product.slug', read_only=True)
+    product_image = serializers.SerializerMethodField()
+    unit = serializers.CharField(source='product.unit', read_only=True)
+    price = serializers.DecimalField(
+        source='product.price',
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    discount_price = serializers.DecimalField(
+        source='product.discount_price',
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+        allow_null=True,
+    )
+    effective_price = serializers.DecimalField(
+        source='product.effective_price',
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    stock_quantity = serializers.IntegerField(source='product.stock_quantity', read_only=True)
+    is_available = serializers.BooleanField(source='product.is_available', read_only=True)
+    item_subtotal = serializers.DecimalField(
+        source='item_total',
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+
+    class Meta:
+        model = CartItem
+        fields = [
+            'id',
+            'product_id',
+            'product_name',
+            'product_slug',
+            'product_image',
+            'unit',
+            'price',
+            'discount_price',
+            'effective_price',
+            'stock_quantity',
+            'is_available',
+            'quantity',
+            'item_subtotal',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = [
+            'id',
+            'product_id',
+            'product_name',
+            'product_slug',
+            'product_image',
+            'unit',
+            'price',
+            'discount_price',
+            'effective_price',
+            'stock_quantity',
+            'is_available',
+            'item_subtotal',
+            'created_at',
+            'updated_at',
+        ]
+
+    def get_product_image(self, obj):
+        if obj.product.image:
+            request = self.context.get('request')
+            if request:
+                return request.build_absolute_uri(obj.product.image.url)
+            return obj.product.image.url
+        return None
+
+
+class CartSerializer(serializers.ModelSerializer):
+    """
+    Serializer for customer shopping cart. Includes all cart items,
+    item counts, subtotal, delivery charges, discounts, and final total.
+    """
+    items = CartItemSerializer(many=True, read_only=True)
+    total_items = serializers.IntegerField(read_only=True)
+    cart_subtotal = serializers.DecimalField(
+        source='subtotal',
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    subtotal = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    delivery_charge = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    discount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+    final_total = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        read_only=True,
+    )
+
+    class Meta:
+        model = Cart
+        fields = [
+            'id',
+            'total_items',
+            'items',
+            'subtotal',
+            'cart_subtotal',
+            'delivery_charge',
+            'discount',
+            'final_total',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = fields
+
+
+class AddToCartSerializer(serializers.Serializer):
+    """
+    Validates payload for adding products to cart:
+    Checks product existence, availability, active state, and inventory limits.
+    """
+    product_id = serializers.IntegerField(
+        required=True,
+        error_messages={"required": "product_id is required."}
+    )
+    quantity = serializers.IntegerField(
+        default=1,
+        min_value=1,
+        required=False,
+        error_messages={"min_value": "Quantity must be at least 1."}
+    )
+
+    def validate_product_id(self, value):
+        try:
+            product = Product.objects.get(pk=value)
+        except Product.DoesNotExist:
+            raise serializers.ValidationError("Product does not exist.")
+        return value
+
+    def validate(self, attrs):
+        product_id = attrs.get('product_id')
+        quantity = attrs.get('quantity', 1)
+        product = Product.objects.get(pk=product_id)
+
+        if not product.is_active or not product.is_available:
+            raise serializers.ValidationError({
+                "product": f"'{product.name}' is currently unavailable for purchase."
+            })
+
+        if product.stock_quantity <= 0:
+            raise serializers.ValidationError({
+                "stock": f"'{product.name}' is currently out of stock."
+            })
+
+        cart = self.context.get('cart')
+        existing_qty = 0
+        if cart:
+            existing_item = cart.items.filter(product=product).first()
+            if existing_item:
+                existing_qty = existing_item.quantity
+
+        total_requested = existing_qty + quantity
+        if total_requested > product.stock_quantity:
+            remaining = product.stock_quantity - existing_qty
+            if remaining <= 0:
+                raise serializers.ValidationError({
+                    "quantity": f"Cannot add more '{product.name}'. You already have {existing_qty} in your cart, which is all available stock."
+                })
+            raise serializers.ValidationError({
+                "quantity": f"Cannot add {quantity} units. Only {remaining} more unit(s) available in stock (current cart: {existing_qty}, stock: {product.stock_quantity})."
+            })
+
+        attrs['product'] = product
+        return attrs
+
+
+class UpdateCartItemSerializer(serializers.Serializer):
+    """
+    Validates payload for updating quantity of a cart line item.
+    """
+    item_id = serializers.IntegerField(
+        required=False,
+        error_messages={"invalid": "Invalid item_id."}
+    )
+    quantity = serializers.IntegerField(
+        required=True,
+        min_value=1,
+        error_messages={
+            "required": "quantity is required.",
+            "min_value": "Quantity must be at least 1.",
+        }
+    )
+
 
 
 

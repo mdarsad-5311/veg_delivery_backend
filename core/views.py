@@ -11,7 +11,7 @@ from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.authtoken.models import Token
-from .models import Category, Product, Address
+from .models import Category, Product, Address, Cart, CartItem
 from .permissions import IsAdminOrReadOnly, IsAdminUserRole
 from .serializers import (
     UserRegistrationSerializer,
@@ -23,6 +23,10 @@ from .serializers import (
     ProductSerializer,
     ProductStockUpdateSerializer,
     AddressSerializer,
+    CartSerializer,
+    CartItemSerializer,
+    AddToCartSerializer,
+    UpdateCartItemSerializer,
 )
 
 
@@ -714,6 +718,218 @@ class AddressSetDefaultAPIView(APIView):
 
     def post(self, request, pk, *args, **kwargs):
         return self._set_default(request, pk)
+
+
+# ==============================================================================
+# Cart Management API Views (Step 7)
+# ==============================================================================
+
+def get_or_create_user_cart(user):
+    """Utility to retrieve or automatically create cart for an authenticated user."""
+    cart, _ = Cart.objects.get_or_create(user=user)
+    return cart
+
+
+class CartView(APIView):
+    """
+    GET /api/cart/
+    Returns current authenticated user's shopping cart with all items,
+    subtotal, delivery fee, discount, and final total.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        cart = get_or_create_user_cart(request.user)
+        serializer = CartSerializer(cart, context={'request': request})
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+class AddToCartView(APIView):
+    """
+    POST /api/cart/add/
+    Adds a product to the authenticated user's shopping cart.
+    If the product is already in the cart, increments the existing quantity.
+    Enforces product availability and stock checks.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, *args, **kwargs):
+        cart = get_or_create_user_cart(request.user)
+        serializer = AddToCartSerializer(data=request.data, context={'cart': cart, 'request': request})
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        product = serializer.validated_data['product']
+        quantity = serializer.validated_data.get('quantity', 1)
+
+        cart_item, created = CartItem.objects.get_or_create(
+            cart=cart,
+            product=product,
+            defaults={'quantity': quantity}
+        )
+
+        if not created:
+            cart_item.quantity += quantity
+            cart_item.save(update_fields=['quantity', 'updated_at'])
+
+        cart_data = CartSerializer(cart, context={'request': request}).data
+        item_data = CartItemSerializer(cart_item, context={'request': request}).data
+
+        return Response(
+            {
+                "message": f"Added {product.name} to cart successfully." if created else f"Updated {product.name} quantity in cart.",
+                "item": item_data,
+                "cart": cart_data,
+            },
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+
+class UpdateCartItemView(APIView):
+    """
+    PATCH /api/cart/update/ or /api/cart/update/{item_id}/
+    PUT /api/cart/update/ or /api/cart/update/{item_id}/
+    Updates the quantity of an existing item in the authenticated user's cart.
+    Validates stock availability for the requested quantity.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def _update_item(self, request, item_id=None):
+        cart = get_or_create_user_cart(request.user)
+        resolved_item_id = item_id or request.data.get('item_id')
+
+        if not resolved_item_id:
+            return Response(
+                {"item_id": ["Cart item ID is required."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = UpdateCartItemSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            cart_item = CartItem.objects.select_related('product', 'cart').get(pk=resolved_item_id)
+        except CartItem.DoesNotExist:
+            return Response({"detail": "Cart item not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if cart_item.cart != cart:
+            return Response(
+                {"detail": "You do not have permission to modify this cart item."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        product = cart_item.product
+        if not product.is_active or not product.is_available:
+            return Response(
+                {"detail": f"'{product.name}' is currently unavailable."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        new_quantity = serializer.validated_data['quantity']
+        if new_quantity > product.stock_quantity:
+            return Response(
+                {"quantity": [f"Cannot set quantity to {new_quantity}. Only {product.stock_quantity} available in stock."]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        cart_item.quantity = new_quantity
+        cart_item.save(update_fields=['quantity', 'updated_at'])
+
+        cart_data = CartSerializer(cart, context={'request': request}).data
+        item_data = CartItemSerializer(cart_item, context={'request': request}).data
+
+        return Response(
+            {
+                "message": f"Updated {product.name} quantity to {new_quantity}.",
+                "item": item_data,
+                "cart": cart_data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def patch(self, request, item_id=None, *args, **kwargs):
+        return self._update_item(request, item_id=item_id)
+
+    def put(self, request, item_id=None, *args, **kwargs):
+        return self._update_item(request, item_id=item_id)
+
+
+class RemoveCartItemView(APIView):
+    """
+    DELETE /api/cart/remove/{item_id}/ or DELETE /api/cart/remove/ (with item_id)
+    Removes a single item from the authenticated user's shopping cart.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def _remove_item(self, request, item_id=None):
+        cart = get_or_create_user_cart(request.user)
+        resolved_item_id = item_id or request.data.get('item_id') or request.query_params.get('item_id')
+
+        if not resolved_item_id:
+            return Response(
+                {"detail": "Cart item ID is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            cart_item = CartItem.objects.select_related('product', 'cart').get(pk=resolved_item_id)
+        except CartItem.DoesNotExist:
+            return Response({"detail": "Cart item not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if cart_item.cart != cart:
+            return Response(
+                {"detail": "You do not have permission to remove this cart item."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        product_name = cart_item.product.name
+        cart_item.delete()
+
+        cart_data = CartSerializer(cart, context={'request': request}).data
+
+        return Response(
+            {
+                "message": f"Removed '{product_name}' from cart successfully.",
+                "cart": cart_data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def delete(self, request, item_id=None, *args, **kwargs):
+        return self._remove_item(request, item_id=item_id)
+
+    def post(self, request, item_id=None, *args, **kwargs):
+        return self._remove_item(request, item_id=item_id)
+
+
+class ClearCartView(APIView):
+    """
+    DELETE /api/cart/clear/
+    Clears all items from the authenticated user's cart and resets totals.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def _clear_cart(self, request):
+        cart = get_or_create_user_cart(request.user)
+        deleted_count, _ = cart.items.all().delete()
+        cart_data = CartSerializer(cart, context={'request': request}).data
+
+        return Response(
+            {
+                "message": "Cart cleared successfully.",
+                "deleted_items": deleted_count,
+                "cart": cart_data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def delete(self, request, *args, **kwargs):
+        return self._clear_cart(request)
+
+    def post(self, request, *args, **kwargs):
+        return self._clear_cart(request)
+
 
 
 
