@@ -4,7 +4,7 @@ API Views for FreshVeg User Authentication, Profile Management, and Category Cat
 
 import os
 from decimal import Decimal
-from django.db import models
+from django.db import models, transaction
 from rest_framework import status, permissions
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -749,7 +749,7 @@ class AddToCartView(APIView):
     POST /api/cart/add/
     Adds a product to the authenticated user's shopping cart.
     If the product is already in the cart, increments the existing quantity.
-    Enforces product availability and stock checks.
+    Enforces atomic concurrency locking, product availability, and stock checks.
     """
     permission_classes = [permissions.IsAuthenticated]
 
@@ -762,18 +762,37 @@ class AddToCartView(APIView):
         product = serializer.validated_data['product']
         quantity = serializer.validated_data.get('quantity', 1)
 
-        cart_item, created = CartItem.objects.get_or_create(
-            cart=cart,
-            product=product,
-            defaults={'quantity': quantity}
-        )
+        with transaction.atomic():
+            # Refresh and lock product to verify live stock concurrency
+            locked_product = Product.objects.select_for_update().get(pk=product.pk)
+            if not locked_product.is_active or not locked_product.is_available:
+                return Response(
+                    {"detail": f"'{locked_product.name}' is currently unavailable."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
-        if not created:
-            cart_item.quantity += quantity
-            cart_item.save(update_fields=['quantity', 'updated_at'])
+            # Retrieve or create cart item with row locking
+            cart_item, created = CartItem.objects.select_for_update().get_or_create(
+                cart=cart,
+                product=locked_product,
+                defaults={'quantity': quantity}
+            )
 
-        cart_data = CartSerializer(cart, context={'request': request}).data
-        item_data = CartItemSerializer(cart_item, context={'request': request}).data
+            if not created:
+                new_quantity = cart_item.quantity + quantity
+                if new_quantity > locked_product.stock_quantity:
+                    remaining = locked_product.stock_quantity - cart_item.quantity
+                    msg = (
+                        f"Cannot add {quantity} units. Adding this would exceed available stock of {locked_product.stock_quantity} "
+                        f"(current cart has {cart_item.quantity}, only {max(0, remaining)} more can be added)."
+                    )
+                    return Response({"quantity": [msg]}, status=status.HTTP_400_BAD_REQUEST)
+
+                cart_item.quantity = new_quantity
+                cart_item.save(update_fields=['quantity', 'updated_at'])
+
+            cart_data = CartSerializer(cart, context={'request': request}).data
+            item_data = CartItemSerializer(cart_item, context={'request': request}).data
 
         return Response(
             {
@@ -790,7 +809,7 @@ class UpdateCartItemView(APIView):
     PATCH /api/cart/update/ or /api/cart/update/{item_id}/
     PUT /api/cart/update/ or /api/cart/update/{item_id}/
     Updates the quantity of an existing item in the authenticated user's cart.
-    Validates stock availability for the requested quantity.
+    Validates atomic row locking and stock availability for requested quantity.
     """
     permission_classes = [permissions.IsAuthenticated]
 
@@ -808,36 +827,37 @@ class UpdateCartItemView(APIView):
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-        try:
-            cart_item = CartItem.objects.select_related('product', 'cart').get(pk=resolved_item_id)
-        except CartItem.DoesNotExist:
-            return Response({"detail": "Cart item not found."}, status=status.HTTP_404_NOT_FOUND)
+        with transaction.atomic():
+            try:
+                cart_item = CartItem.objects.select_for_update().select_related('product', 'cart').get(pk=resolved_item_id)
+            except CartItem.DoesNotExist:
+                return Response({"detail": "Cart item not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        if cart_item.cart != cart:
-            return Response(
-                {"detail": "You do not have permission to modify this cart item."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+            if cart_item.cart != cart:
+                return Response(
+                    {"detail": "You do not have permission to modify this cart item."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
 
-        product = cart_item.product
-        if not product.is_active or not product.is_available:
-            return Response(
-                {"detail": f"'{product.name}' is currently unavailable."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            product = cart_item.product
+            if not product.is_active or not product.is_available:
+                return Response(
+                    {"detail": f"'{product.name}' is currently unavailable."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
-        new_quantity = serializer.validated_data['quantity']
-        if new_quantity > product.stock_quantity:
-            return Response(
-                {"quantity": [f"Cannot set quantity to {new_quantity}. Only {product.stock_quantity} available in stock."]},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            new_quantity = serializer.validated_data['quantity']
+            if new_quantity > product.stock_quantity:
+                return Response(
+                    {"quantity": [f"Cannot set quantity to {new_quantity}. Only {product.stock_quantity} available in stock."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
-        cart_item.quantity = new_quantity
-        cart_item.save(update_fields=['quantity', 'updated_at'])
+            cart_item.quantity = new_quantity
+            cart_item.save(update_fields=['quantity', 'updated_at'])
 
-        cart_data = CartSerializer(cart, context={'request': request}).data
-        item_data = CartItemSerializer(cart_item, context={'request': request}).data
+            cart_data = CartSerializer(cart, context={'request': request}).data
+            item_data = CartItemSerializer(cart_item, context={'request': request}).data
 
         return Response(
             {
@@ -872,21 +892,22 @@ class RemoveCartItemView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        try:
-            cart_item = CartItem.objects.select_related('product', 'cart').get(pk=resolved_item_id)
-        except CartItem.DoesNotExist:
-            return Response({"detail": "Cart item not found."}, status=status.HTTP_404_NOT_FOUND)
+        with transaction.atomic():
+            try:
+                cart_item = CartItem.objects.select_for_update().select_related('product', 'cart').get(pk=resolved_item_id)
+            except CartItem.DoesNotExist:
+                return Response({"detail": "Cart item not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        if cart_item.cart != cart:
-            return Response(
-                {"detail": "You do not have permission to remove this cart item."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+            if cart_item.cart != cart:
+                return Response(
+                    {"detail": "You do not have permission to remove this cart item."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
 
-        product_name = cart_item.product.name
-        cart_item.delete()
+            product_name = cart_item.product.name
+            cart_item.delete()
 
-        cart_data = CartSerializer(cart, context={'request': request}).data
+            cart_data = CartSerializer(cart, context={'request': request}).data
 
         return Response(
             {
@@ -911,9 +932,10 @@ class ClearCartView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def _clear_cart(self, request):
-        cart = get_or_create_user_cart(request.user)
-        deleted_count, _ = cart.items.all().delete()
-        cart_data = CartSerializer(cart, context={'request': request}).data
+        with transaction.atomic():
+            cart = get_or_create_user_cart(request.user)
+            deleted_count, _ = cart.items.all().delete()
+            cart_data = CartSerializer(cart, context={'request': request}).data
 
         return Response(
             {

@@ -2196,6 +2196,68 @@ class CartAPITests(APITestCase):
         self.assertEqual(res1_after.data['total_items'], 2)
         self.assertEqual(res1_after.data['items'][0]['product_name'], 'Fresh Red Tomato')
 
+    # 8. Security & Concurrency Audit Tests
+    def test_concurrent_add_rechecks_stock_limit(self):
+        """Test atomic stock re-check prevents combined additions from exceeding stock limit."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        # prod_onion has stock 5. Add 3 onions (valid).
+        res1 = self.client.post('/api/cart/add/', {"product_id": self.prod_onion.id, "quantity": 3})
+        self.assertEqual(res1.status_code, status.HTTP_201_CREATED)
+
+        # Attempt to add 3 more (3 + 3 = 6 > 5) -> must be rejected with 400
+        res2 = self.client.post('/api/cart/add/', {"product_id": self.prod_onion.id, "quantity": 3})
+        self.assertEqual(res2.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('quantity', res2.data)
+
+        # Verify cart quantity remained safely at 3
+        cart = Cart.objects.get(user=self.user1)
+        item = cart.items.get(product=self.prod_onion)
+        self.assertEqual(item.quantity, 3)
+
+    def test_product_price_update_dynamically_reflected_in_cart(self):
+        """Test that updating product price/discount dynamically reflects in existing cart line items."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        # Add 2 tomatoes: price 40.00, discount 35.00 -> 2 * 35.00 = 70.00
+        self.client.post('/api/cart/add/', {"product_id": self.prod_tomato.id, "quantity": 2})
+
+        cart_res = self.client.get('/api/cart/')
+        self.assertEqual(Decimal(cart_res.data['final_total']), Decimal('70.00'))
+
+        # Update tomato prices in database (e.g. price 50.00, discount 45.00)
+        self.prod_tomato.price = Decimal('50.00')
+        self.prod_tomato.discount_price = Decimal('45.00')
+        self.prod_tomato.save()
+
+        # View cart again: must dynamically reflect new price (2 * 45.00 = 90.00)
+        cart_res2 = self.client.get('/api/cart/')
+        self.assertEqual(Decimal(cart_res2.data['cart_subtotal']), Decimal('90.00'))
+        self.assertEqual(Decimal(cart_res2.data['final_total']), Decimal('90.00'))
+        self.assertEqual(cart_res2.data['items'][0]['effective_price'], '45.00')
+        self.assertEqual(cart_res2.data['items'][0]['item_subtotal'], '90.00')
+
+    def test_discount_price_removal_reflected_in_cart(self):
+        """Test that removing a promotional discount falls back to regular price in cart."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        self.client.post('/api/cart/add/', {"product_id": self.prod_tomato.id, "quantity": 2})
+
+        # Remove discount price
+        self.prod_tomato.discount_price = None
+        self.prod_tomato.save()
+
+        # View cart: must fall back to regular price (2 * 40.00 = 80.00)
+        cart_res = self.client.get('/api/cart/')
+        self.assertEqual(Decimal(cart_res.data['final_total']), Decimal('80.00'))
+        self.assertEqual(cart_res.data['items'][0]['effective_price'], '40.00')
+        self.assertEqual(cart_res.data['items'][0]['item_subtotal'], '80.00')
+
+    def test_final_total_never_negative(self):
+        """Test that Cart.final_total is guarded against negative values."""
+        cart = Cart.objects.get_or_create(user=self.user1)[0]
+        # Cart with 0 items
+        self.assertEqual(cart.final_total, Decimal('0.00'))
+        self.assertGreaterEqual(cart.final_total, Decimal('0.00'))
+
+
 
 
 
