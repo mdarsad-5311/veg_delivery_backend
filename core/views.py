@@ -11,7 +11,7 @@ from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.authtoken.models import Token
-from .models import Category, Product
+from .models import Category, Product, Address
 from .permissions import IsAdminOrReadOnly, IsAdminUserRole
 from .serializers import (
     UserRegistrationSerializer,
@@ -22,6 +22,7 @@ from .serializers import (
     CategorySerializer,
     ProductSerializer,
     ProductStockUpdateSerializer,
+    AddressSerializer,
 )
 
 
@@ -556,5 +557,163 @@ class ProductStockUpdateAPIView(APIView):
 
     def patch(self, request, pk, *args, **kwargs):
         return self._update_stock(request, pk)
+
+
+# ==============================================================================
+# Address Views (Step 6)
+# ==============================================================================
+
+class AddressListCreateAPIView(APIView):
+    """
+    GET  /api/addresses/ - List authenticated user's delivery addresses.
+    POST /api/addresses/ - Create a new delivery address for the user.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, *args, **kwargs):
+        queryset = Address.objects.filter(user=request.user).order_by('-is_default', '-created_at')
+        serializer = AddressSerializer(queryset, many=True, context={'request': request})
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    def post(self, request, *args, **kwargs):
+        serializer = AddressSerializer(data=request.data, context={'request': request})
+        if serializer.is_valid():
+            address = serializer.save()
+            return Response(
+                {
+                    "message": "Address created successfully.",
+                    "address": AddressSerializer(address, context={'request': request}).data,
+                },
+                status=status.HTTP_201_CREATED,
+            )
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+
+class AddressDetailAPIView(APIView):
+    """
+    GET    /api/addresses/{id}/ - Retrieve address details (Owner or Admin).
+    PUT    /api/addresses/{id}/ - Full update of address (Owner or Admin).
+    PATCH  /api/addresses/{id}/ - Partial update of address (Owner or Admin).
+    DELETE /api/addresses/{id}/ - Delete address (Owner or Admin).
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_object(self, pk, user):
+        try:
+            address = Address.objects.get(pk=pk)
+        except Address.DoesNotExist:
+            return None, Response(
+                {"detail": "Address not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        is_admin = bool(
+            user.is_staff or (hasattr(user, 'profile') and user.profile.role == 'admin')
+        )
+        if address.user != user and not is_admin:
+            return None, Response(
+                {"detail": "You do not have permission to access or modify this address."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return address, None
+
+    def get(self, request, pk, *args, **kwargs):
+        address, err_response = self.get_object(pk, request.user)
+        if err_response:
+            return err_response
+        serializer = AddressSerializer(address, context={'request': request})
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    def put(self, request, pk, *args, **kwargs):
+        address, err_response = self.get_object(pk, request.user)
+        if err_response:
+            return err_response
+        serializer = AddressSerializer(address, data=request.data, context={'request': request})
+        if serializer.is_valid():
+            updated = serializer.save()
+            return Response(
+                {
+                    "message": "Address updated successfully.",
+                    "address": AddressSerializer(updated, context={'request': request}).data,
+                },
+                status=status.HTTP_200_OK,
+            )
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    def patch(self, request, pk, *args, **kwargs):
+        address, err_response = self.get_object(pk, request.user)
+        if err_response:
+            return err_response
+        serializer = AddressSerializer(address, data=request.data, partial=True, context={'request': request})
+        if serializer.is_valid():
+            updated = serializer.save()
+            return Response(
+                {
+                    "message": "Address updated successfully.",
+                    "address": AddressSerializer(updated, context={'request': request}).data,
+                },
+                status=status.HTTP_200_OK,
+            )
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    def delete(self, request, pk, *args, **kwargs):
+        address, err_response = self.get_object(pk, request.user)
+        if err_response:
+            return err_response
+
+        was_default = address.is_default
+        user = address.user
+        address.delete()
+
+        # If the deleted address was default, promote the most recent remaining address
+        if was_default:
+            remaining = Address.objects.filter(user=user).order_by('-created_at').first()
+            if remaining:
+                remaining.is_default = True
+                remaining.save()
+
+        return Response(
+            {"message": "Address deleted successfully."},
+            status=status.HTTP_200_OK,
+        )
+
+
+class AddressSetDefaultAPIView(APIView):
+    """
+    PATCH /api/addresses/{id}/set-default/ - Sets the specified address as the default address.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def _set_default(self, request, pk):
+        try:
+            address = Address.objects.get(pk=pk)
+        except Address.DoesNotExist:
+            return Response({"detail": "Address not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        is_admin = bool(
+            request.user.is_staff or (hasattr(request.user, 'profile') and request.user.profile.role == 'admin')
+        )
+        if address.user != request.user and not is_admin:
+            return Response(
+                {"detail": "You do not have permission to modify this address."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        address.is_default = True
+        address.save()  # Address.save() unsets any other default for this user
+        return Response(
+            {
+                "message": "Default address updated successfully.",
+                "address": AddressSerializer(address, context={'request': request}).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def patch(self, request, pk, *args, **kwargs):
+        return self._set_default(request, pk)
+
+    def post(self, request, pk, *args, **kwargs):
+        return self._set_default(request, pk)
+
 
 

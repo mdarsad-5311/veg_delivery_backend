@@ -1472,4 +1472,339 @@ class ProductAPITests(APITestCase):
         self.assertEqual(detail_res.status_code, status.HTTP_404_NOT_FOUND)
 
 
+# ==============================================================================
+# Address API Tests (Step 6)
+# ==============================================================================
+
+class AddressAPITests(APITestCase):
+    """
+    Test suite for Address CRUD APIs, default address management,
+    user data isolation, ownership permissions, and validations.
+    """
+
+    def setUp(self):
+        # 1. User 1 & Token
+        self.user1 = User.objects.create_user(
+            username='address_user1',
+            email='user1@freshveg.com',
+            password='Password123!',
+            first_name='Amit',
+            last_name='Kumar',
+        )
+        UserProfile.objects.create(
+            user=self.user1,
+            phone_number='9876500111',
+            role='customer',
+            is_verified=True,
+        )
+        self.token1 = Token.objects.create(user=self.user1)
+
+        # 2. User 2 & Token
+        self.user2 = User.objects.create_user(
+            username='address_user2',
+            email='user2@freshveg.com',
+            password='Password123!',
+            first_name='Pooja',
+            last_name='Singh',
+        )
+        UserProfile.objects.create(
+            user=self.user2,
+            phone_number='9876500222',
+            role='customer',
+            is_verified=True,
+        )
+        self.token2 = Token.objects.create(user=self.user2)
+
+        # 3. Admin User & Token
+        self.admin_user = User.objects.create_user(
+            username='address_admin',
+            email='admin@freshveg.com',
+            password='AdminPassword123!',
+            first_name='Admin',
+            last_name='User',
+            is_staff=True,
+        )
+        UserProfile.objects.create(
+            user=self.admin_user,
+            phone_number='9876500333',
+            role='admin',
+            is_verified=True,
+        )
+        self.admin_token = Token.objects.create(user=self.admin_user)
+
+        # 4. User 1 Addresses
+        self.addr1_u1 = Address.objects.create(
+            user=self.user1,
+            full_name='Amit Kumar',
+            phone_number='9876500111',
+            address_line_1='Flat 101, Green Heights',
+            address_line_2='Sector 14',
+            landmark='Opposite City Mall',
+            city='Gurugram',
+            state='Haryana',
+            postal_code='122001',
+            address_type='home',
+            is_default=True,
+        )
+        self.addr2_u1 = Address.objects.create(
+            user=self.user1,
+            full_name='Amit Kumar (Office)',
+            phone_number='9876500111',
+            address_line_1='Cyber City, Tower B, 4th Floor',
+            address_line_2='DLF Phase 2',
+            landmark='Near Metro Station',
+            city='Gurugram',
+            state='Haryana',
+            postal_code='122002',
+            address_type='office',
+            is_default=False,
+        )
+
+        # 5. User 2 Address
+        self.addr1_u2 = Address.objects.create(
+            user=self.user2,
+            full_name='Pooja Singh',
+            phone_number='9876500222',
+            address_line_1='House No. 42, Sunrise Villa',
+            address_line_2='Indiranagar',
+            landmark='Near Metro Pillar 80',
+            city='Bangalore',
+            state='Karnataka',
+            postal_code='560038',
+            address_type='home',
+            is_default=True,
+        )
+
+    # 1. Unauthenticated Rejections
+    def test_unauthenticated_requests_rejected(self):
+        """Test unauthenticated requests are rejected with 401 Unauthorized."""
+        res_list = self.client.get('/api/addresses/')
+        self.assertEqual(res_list.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        res_post = self.client.post('/api/addresses/', {})
+        self.assertEqual(res_post.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        res_detail = self.client.get(f'/api/addresses/{self.addr1_u1.id}/')
+        self.assertEqual(res_detail.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        res_delete = self.client.delete(f'/api/addresses/{self.addr1_u1.id}/')
+        self.assertEqual(res_delete.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        res_default = self.client.patch(f'/api/addresses/{self.addr1_u1.id}/set-default/')
+        self.assertEqual(res_default.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    # 2. Address Creation Tests
+    def test_address_creation_success(self):
+        """Test authenticated user can add a new address."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        payload = {
+            "full_name": "Amit Kumar (Parents Home)",
+            "phone_number": "9876500111",
+            "address_line_1": "B-204, Royal Palms",
+            "address_line_2": "Sohna Road",
+            "landmark": "Next to Park",
+            "city": "Gurugram",
+            "state": "Haryana",
+            "postal_code": "122018",
+            "address_type": "other",
+            "is_default": False,
+        }
+        response = self.client.post('/api/addresses/', payload)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertIn('address', response.data)
+        addr_data = response.data['address']
+        self.assertEqual(addr_data['full_name'], "Amit Kumar (Parents Home)")
+        self.assertEqual(addr_data['city'], "Gurugram")
+        self.assertEqual(addr_data['postal_code'], "122018")
+
+        # Verify DB association with user1
+        new_addr = Address.objects.get(id=addr_data['id'])
+        self.assertEqual(new_addr.user, self.user1)
+
+    def test_first_address_automatically_becomes_default(self):
+        """Test the very first address created by a user automatically becomes default."""
+        new_user = User.objects.create_user(
+            username='fresh_user',
+            email='fresh@freshveg.com',
+            password='Password123!',
+        )
+        token = Token.objects.create(user=new_user)
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {token.key}')
+
+        payload = {
+            "full_name": "Fresh User",
+            "phone_number": "9112233445",
+            "address_line_1": "100 New Colony",
+            "city": "Jaipur",
+            "state": "Rajasthan",
+            "postal_code": "302001",
+            "is_default": False,  # Even if sent as false, first address becomes default
+        }
+        response = self.client.post('/api/addresses/', payload)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(response.data['address']['is_default'])
+
+    def test_address_creation_invalid_data_validation(self):
+        """Test validation fails when required address fields are missing or invalid."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        payload = {
+            "full_name": "",           # Blank
+            "phone_number": "123",     # Invalid short phone
+            "address_line_1": "",      # Blank
+            "city": "",                # Blank
+            "state": "",               # Blank
+            "postal_code": "",         # Blank
+        }
+        response = self.client.post('/api/addresses/', payload)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('full_name', response.data)
+        self.assertIn('phone_number', response.data)
+        self.assertIn('address_line_1', response.data)
+        self.assertIn('city', response.data)
+        self.assertIn('state', response.data)
+        self.assertIn('postal_code', response.data)
+
+    # 3. Address Listing & Data Isolation
+    def test_address_listing_user_data_isolation(self):
+        """Test user listing only returns their own addresses, isolating other users' data."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        response = self.client.get('/api/addresses/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ids = [a['id'] for a in response.data]
+        self.assertIn(self.addr1_u1.id, ids)
+        self.assertIn(self.addr2_u1.id, ids)
+        # User 2 address must NEVER appear
+        self.assertNotIn(self.addr1_u2.id, ids)
+        self.assertEqual(len(response.data), 2)
+
+    # 4. Address Details & Ownership Permission
+    def test_address_detail_retrieval_owner(self):
+        """Test owner can view their own address details."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        response = self.client.get(f'/api/addresses/{self.addr1_u1.id}/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['id'], self.addr1_u1.id)
+        self.assertEqual(response.data['city'], 'Gurugram')
+
+    def test_address_detail_cross_user_forbidden(self):
+        """Test user cannot access another user's address details (403 Forbidden)."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token2.key}')
+        # User 2 tries to access User 1's address
+        response = self.client.get(f'/api/addresses/{self.addr1_u1.id}/')
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertIn('permission', response.data['detail'].lower())
+
+    def test_address_detail_nonexistent_returns_404(self):
+        """Test 404 response when address ID does not exist."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        response = self.client.get('/api/addresses/999999/')
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    # 5. Address Update Tests
+    def test_address_full_update_put(self):
+        """Test owner can perform full update via PUT."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        payload = {
+            "full_name": "Amit Kumar Updated",
+            "phone_number": "9876500999",
+            "address_line_1": "Flat 505, Tower C",
+            "address_line_2": "Sector 14 Extension",
+            "landmark": "Near Community Center",
+            "city": "Gurugram",
+            "state": "Haryana",
+            "postal_code": "122001",
+            "address_type": "home",
+            "is_default": True,
+        }
+        response = self.client.put(f'/api/addresses/{self.addr1_u1.id}/', payload)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.addr1_u1.refresh_from_db()
+        self.assertEqual(self.addr1_u1.full_name, "Amit Kumar Updated")
+        self.assertEqual(self.addr1_u1.address_line_1, "Flat 505, Tower C")
+
+    def test_address_partial_update_patch(self):
+        """Test owner can partially update address via PATCH."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        payload = {"landmark": "Behind Community Club"}
+        response = self.client.patch(f'/api/addresses/{self.addr1_u1.id}/', payload)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.addr1_u1.refresh_from_db()
+        self.assertEqual(self.addr1_u1.landmark, "Behind Community Club")
+
+    def test_address_update_cross_user_forbidden(self):
+        """Test user cannot update another user's address (403 Forbidden)."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token2.key}')
+        payload = {"city": "Hacked City"}
+        response = self.client.patch(f'/api/addresses/{self.addr1_u1.id}/', payload)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.addr1_u1.refresh_from_db()
+        self.assertEqual(self.addr1_u1.city, "Gurugram")  # Unmodified
+
+    # 6. Address Deletion Tests
+    def test_address_deletion_success(self):
+        """Test owner can delete their address."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        addr_id = self.addr2_u1.id
+        response = self.client.delete(f'/api/addresses/{addr_id}/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(Address.objects.filter(id=addr_id).exists())
+
+    def test_address_deletion_cross_user_forbidden(self):
+        """Test user cannot delete another user's address (403 Forbidden)."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token2.key}')
+        response = self.client.delete(f'/api/addresses/{self.addr1_u1.id}/')
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertTrue(Address.objects.filter(id=self.addr1_u1.id).exists())
+
+    def test_deleting_default_address_promotes_remaining_address(self):
+        """Test that deleting the default address automatically promotes the next address to default."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        self.assertTrue(self.addr1_u1.is_default)
+        self.assertFalse(self.addr2_u1.is_default)
+
+        # Delete default address
+        response = self.client.delete(f'/api/addresses/{self.addr1_u1.id}/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        # Remaining address should now be default
+        self.addr2_u1.refresh_from_db()
+        self.assertTrue(self.addr2_u1.is_default)
+
+    # 7. Default Address Exclusivity Tests
+    def test_default_address_exclusivity_via_set_default_endpoint(self):
+        """Test setting an address as default unsets any previous default for that user."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token1.key}')
+        self.assertTrue(self.addr1_u1.is_default)
+        self.assertFalse(self.addr2_u1.is_default)
+
+        # Set address 2 as default
+        response = self.client.patch(f'/api/addresses/{self.addr2_u1.id}/set-default/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(response.data['address']['is_default'])
+
+        # Verify in DB: address 2 is default, address 1 is no longer default
+        self.addr2_u1.refresh_from_db()
+        self.addr1_u1.refresh_from_db()
+        self.assertTrue(self.addr2_u1.is_default)
+        self.assertFalse(self.addr1_u1.is_default)
+
+        # Exactly 1 default address exists for user1
+        self.assertEqual(Address.objects.filter(user=self.user1, is_default=True).count(), 1)
+
+    def test_set_default_cross_user_forbidden(self):
+        """Test user cannot set another user's address as default (403 Forbidden)."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.token2.key}')
+        response = self.client.patch(f'/api/addresses/{self.addr1_u1.id}/set-default/')
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    # 8. Admin Access Test
+    def test_admin_can_retrieve_customer_address(self):
+        """Test admin can view any customer's address details."""
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+        response = self.client.get(f'/api/addresses/{self.addr1_u1.id}/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['id'], self.addr1_u1.id)
+
+
+
 

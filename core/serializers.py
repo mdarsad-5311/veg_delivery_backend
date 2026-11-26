@@ -7,7 +7,7 @@ from rest_framework import serializers
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
-from .models import UserProfile, Cart, Category, Product
+from .models import UserProfile, Cart, Category, Product, Address
 
 
 # ==============================================================================
@@ -457,5 +457,84 @@ class ProductStockUpdateSerializer(serializers.Serializer):
         required=True,
         error_messages={"min_value": "Stock quantity cannot be negative."}
     )
+
+
+# ==============================================================================
+# Address Serializers (Step 6)
+# ==============================================================================
+
+class AddressSerializer(serializers.ModelSerializer):
+    """
+    Serializer for customer delivery addresses with field validations
+    and automated user association.
+    """
+    class Meta:
+        model = Address
+        fields = [
+            'id',
+            'user',
+            'full_name',
+            'phone_number',
+            'address_line_1',
+            'address_line_2',
+            'landmark',
+            'city',
+            'state',
+            'postal_code',
+            'address_type',
+            'is_default',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = ['id', 'user', 'created_at', 'updated_at']
+
+    def validate_full_name(self, value):
+        name = value.strip()
+        if not name:
+            raise serializers.ValidationError("Full name cannot be blank.")
+        return name
+
+    def validate_phone_number(self, value):
+        phone = value.strip().replace(' ', '').replace('-', '')
+        if not phone or len(phone) < 10:
+            raise serializers.ValidationError("Please provide a valid phone number (minimum 10 digits).")
+        return phone
+
+    def validate_address_line_1(self, value):
+        addr = value.strip()
+        if not addr:
+            raise serializers.ValidationError("Address line 1 cannot be blank.")
+        return addr
+
+    def validate_city(self, value):
+        city = value.strip()
+        if not city:
+            raise serializers.ValidationError("City cannot be blank.")
+        return city
+
+    def validate_state(self, value):
+        state = value.strip()
+        if not state:
+            raise serializers.ValidationError("State cannot be blank.")
+        return state
+
+    def validate_postal_code(self, value):
+        pin = value.strip().replace(' ', '')
+        if not pin or len(pin) < 4:
+            raise serializers.ValidationError("Please provide a valid postal code.")
+        return pin
+
+    def create(self, validated_data):
+        request = self.context.get('request')
+        if request and hasattr(request, 'user') and request.user.is_authenticated:
+            validated_data['user'] = request.user
+
+        user = validated_data.get('user')
+        # If user has no existing addresses, set this address as default
+        if user and not Address.objects.filter(user=user).exists():
+            validated_data['is_default'] = True
+
+        return super().create(validated_data)
+
 
 
