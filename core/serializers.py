@@ -7,7 +7,18 @@ from rest_framework import serializers
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
-from .models import UserProfile, Cart, CartItem, Category, Product, Address
+from .models import (
+    UserProfile,
+    Cart,
+    CartItem,
+    Category,
+    Product,
+    Address,
+    Order,
+    OrderItem,
+    Payment,
+    DeliverySlot,
+)
 
 
 # ==============================================================================
@@ -753,5 +764,637 @@ class UpdateCartItemSerializer(serializers.Serializer):
     )
 
 
+# ==============================================================================
+# Order Serializers (Step 8)
+# ==============================================================================
+
+class DeliverySlotSummarySerializer(serializers.ModelSerializer):
+    """Compact summary of delivery slot information for orders."""
+    formatted_time = serializers.SerializerMethodField()
+
+    class Meta:
+        model = DeliverySlot
+        fields = [
+            'id',
+            'name',
+            'delivery_date',
+            'start_time',
+            'end_time',
+            'formatted_time',
+        ]
+        read_only_fields = fields
+
+    def get_formatted_time(self, obj):
+        try:
+            return f"{obj.start_time.strftime('%I:%M %p')} - {obj.end_time.strftime('%I:%M %p')}"
+        except Exception:
+            return f"{obj.start_time} - {obj.end_time}"
 
 
+class PaymentSummarySerializer(serializers.ModelSerializer):
+    """Payment transaction summary for order details."""
+    payment_method_display = serializers.CharField(source='get_payment_method_display', read_only=True)
+    payment_status_display = serializers.CharField(source='get_payment_status_display', read_only=True)
+
+    class Meta:
+        model = Payment
+        fields = [
+            'id',
+            'payment_method',
+            'payment_method_display',
+            'transaction_id',
+            'gateway_name',
+            'gateway_order_id',
+            'gateway_payment_id',
+            'currency',
+            'amount',
+            'payment_status',
+            'payment_status_display',
+            'payment_date',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+
+class OrderItemSerializer(serializers.ModelSerializer):
+    """
+    Immutable line item snapshot of an ordered vegetable/fruit.
+    """
+    product_image = serializers.SerializerMethodField()
+
+    class Meta:
+        model = OrderItem
+        fields = [
+            'id',
+            'product',
+            'product_name',
+            'product_image',
+            'product_price',
+            'quantity',
+            'unit',
+            'total_price',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+    def get_product_image(self, obj):
+        if obj.product and obj.product.image:
+            request = self.context.get('request')
+            if request:
+                return request.build_absolute_uri(obj.product.image.url)
+            return obj.product.image.url
+        return None
+
+
+class OrderCreateSerializer(serializers.Serializer):
+    """
+    Validates checkout payload:
+    - address_id: must belong to the authenticated customer
+    - delivery_slot_id: optional, must be active, capacity available, date >= today
+    - payment_method: COD, UPI, online
+    - customer_note: optional text
+    """
+    address_id = serializers.IntegerField(
+        required=True,
+        error_messages={"required": "address_id is required."}
+    )
+    delivery_slot_id = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+    )
+    payment_method = serializers.ChoiceField(
+        choices=Payment.PAYMENT_METHOD_CHOICES,
+        default='COD',
+    )
+    customer_note = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        max_length=500,
+    )
+
+    def validate_address_id(self, value):
+        request = self.context.get('request')
+        try:
+            address = Address.objects.get(pk=value)
+        except Address.DoesNotExist:
+            raise serializers.ValidationError("Delivery address does not exist.")
+
+        if request and address.user != request.user:
+            raise serializers.ValidationError("You do not have permission to use this address.")
+
+        return value
+
+    def validate_delivery_slot_id(self, value):
+        if value is None:
+            return value
+        try:
+            slot = DeliverySlot.objects.get(pk=value, is_active=True)
+        except DeliverySlot.DoesNotExist:
+            raise serializers.ValidationError("Delivery slot does not exist or is inactive.")
+
+        from django.utils import timezone
+        today = timezone.localdate()
+        if slot.delivery_date and slot.delivery_date < today:
+            raise serializers.ValidationError("Selected delivery slot date is in the past.")
+
+        # Check capacity
+        active_orders = slot.orders.filter(
+            order_status__in=['pending', 'confirmed', 'processing', 'packed', 'out_for_delivery']
+        ).count()
+        if active_orders >= slot.max_orders:
+            raise serializers.ValidationError("Selected delivery slot is fully booked. Please choose another slot.")
+
+        return value
+
+    def validate(self, attrs):
+        request = self.context.get('request')
+        if not request or not request.user.is_authenticated:
+            raise serializers.ValidationError("Authentication is required.")
+
+        cart = Cart.objects.filter(user=request.user).first()
+        if not cart or not cart.items.exists():
+            raise serializers.ValidationError({
+                "cart": "Your shopping cart is empty. Add products before placing an order."
+            })
+
+        # Verify stock and availability for each cart item
+        for item in cart.items.select_related('product'):
+            prod = item.product
+            if not prod.is_active or not prod.is_available:
+                raise serializers.ValidationError({
+                    "stock": f"'{prod.name}' is currently unavailable."
+                })
+            if item.quantity > prod.stock_quantity:
+                raise serializers.ValidationError({
+                    "stock": f"Insufficient stock for '{prod.name}'. Only {prod.stock_quantity} available, but {item.quantity} requested."
+                })
+
+        return attrs
+
+
+class OrderDetailSerializer(serializers.ModelSerializer):
+    """
+    Complete order representation for order detail endpoint and checkout response.
+    Includes immutable snapshots of address and line items, plus slot and payment summaries.
+    """
+    items = OrderItemSerializer(many=True, read_only=True)
+    items_count = serializers.IntegerField(source='items.count', read_only=True)
+    total_items = serializers.SerializerMethodField()
+    order_status_display = serializers.CharField(source='get_order_status_display', read_only=True)
+    payment_status_display = serializers.CharField(source='get_payment_status_display', read_only=True)
+    delivery_slot_details = DeliverySlotSummarySerializer(source='delivery_slot', read_only=True)
+    shipping_address = serializers.SerializerMethodField()
+    latest_payment = serializers.SerializerMethodField()
+    delivery_partner_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Order
+        fields = [
+            'id',
+            'order_number',
+            'order_status',
+            'order_status_display',
+            'payment_status',
+            'payment_status_display',
+            'subtotal',
+            'delivery_charge',
+            'discount_amount',
+            'total_amount',
+            'shipping_address',
+            'delivery_slot',
+            'delivery_slot_details',
+            'latest_payment',
+            'delivery_partner',
+            'delivery_partner_name',
+            'delivered_at',
+            'items_count',
+            'total_items',
+            'items',
+            'customer_note',
+            'created_at',
+            'updated_at',
+        ]
+        read_only_fields = fields
+
+    def get_delivery_partner_name(self, obj):
+        if obj.delivery_partner:
+            full = f"{obj.delivery_partner.first_name} {obj.delivery_partner.last_name}".strip()
+            return full or obj.delivery_partner.username
+        return None
+
+    def get_total_items(self, obj):
+        return sum(item.quantity for item in obj.items.all())
+
+    def get_shipping_address(self, obj):
+        return {
+            'full_name': obj.shipping_full_name,
+            'phone_number': obj.shipping_phone_number,
+            'address_line_1': obj.shipping_address_line_1,
+            'address_line_2': obj.shipping_address_line_2,
+            'landmark': obj.shipping_landmark,
+            'city': obj.shipping_city,
+            'state': obj.shipping_state,
+            'postal_code': obj.shipping_postal_code,
+        }
+
+    def get_latest_payment(self, obj):
+        latest = obj.payments.order_by('-created_at').first()
+        if latest:
+            return PaymentSummarySerializer(latest).data
+        return None
+
+
+class OrderListSerializer(serializers.ModelSerializer):
+    """
+    Compact order summary for customer order history.
+    """
+    items_count = serializers.IntegerField(source='items.count', read_only=True)
+    total_items = serializers.SerializerMethodField()
+    order_status_display = serializers.CharField(source='get_order_status_display', read_only=True)
+    payment_status_display = serializers.CharField(source='get_payment_status_display', read_only=True)
+    payment_method = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Order
+        fields = [
+            'id',
+            'order_number',
+            'order_status',
+            'order_status_display',
+            'payment_status',
+            'payment_status_display',
+            'payment_method',
+            'subtotal',
+            'delivery_charge',
+            'discount_amount',
+            'total_amount',
+            'shipping_city',
+            'items_count',
+            'total_items',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+    def get_total_items(self, obj):
+        return sum(item.quantity for item in obj.items.all())
+
+    def get_payment_method(self, obj):
+        latest = obj.payments.order_by('-created_at').first()
+        return latest.payment_method if latest else 'COD'
+
+
+class OrderCancelSerializer(serializers.Serializer):
+    """
+    Serializer for cancelling an order.
+    """
+    reason = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        max_length=255,
+        default='Customer requested cancellation'
+    )
+
+
+class OrderStatusUpdateSerializer(serializers.Serializer):
+    """
+    Administrative serializer for updating order and payment statuses.
+    """
+    order_status = serializers.ChoiceField(
+        choices=Order.ORDER_STATUS_CHOICES,
+        required=True,
+    )
+    payment_status = serializers.ChoiceField(
+        choices=Order.PAYMENT_STATUS_CHOICES,
+        required=False,
+    )
+
+
+# ==============================================================================
+# Payment Serializers (Step 9)
+# ==============================================================================
+
+class PaymentInitiateSerializer(serializers.Serializer):
+    """
+    Validates payment initiation payload:
+    - order_number: existing order to pay for
+    - payment_method: COD, UPI, or online
+    - amount: optional explicit amount check
+    """
+    order_number = serializers.CharField(
+        required=True,
+        error_messages={"required": "order_number is required."}
+    )
+    payment_method = serializers.ChoiceField(
+        choices=Payment.PAYMENT_METHOD_CHOICES,
+        default='online',
+    )
+    amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        required=False,
+        min_value=Decimal('0.01'),
+    )
+
+    def validate_order_number(self, value):
+        val = value.strip()
+        if not val:
+            raise serializers.ValidationError("order_number cannot be blank.")
+        return val
+
+
+class PaymentVerifySerializer(serializers.Serializer):
+    """
+    Validates server-side payment verification payload:
+    - order_number: associated order (required)
+    - razorpay_order_id: Razorpay order ID (required, non-empty)
+    - razorpay_payment_id: Razorpay payment ID (required, non-empty)
+    - razorpay_signature: HMAC-SHA256 signature generated by Razorpay (required, non-empty)
+    - gateway_signature: alias for razorpay_signature
+    - transaction_id: optional internal transaction reference
+    - status: optional status indicator (ignored as proof of payment)
+    - amount: optional amount validation against database order total
+    """
+    order_number = serializers.CharField(
+        required=True,
+        error_messages={"required": "order_number is required."}
+    )
+    razorpay_order_id = serializers.CharField(
+        required=True,
+        error_messages={"required": "razorpay_order_id is required for payment verification."}
+    )
+    razorpay_payment_id = serializers.CharField(
+        required=True,
+        error_messages={"required": "razorpay_payment_id is required for payment verification."}
+    )
+    razorpay_signature = serializers.CharField(
+        required=False,
+        allow_blank=True,
+    )
+    gateway_signature = serializers.CharField(
+        required=False,
+        allow_blank=True,
+    )
+    transaction_id = serializers.CharField(
+        required=False,
+        allow_blank=True,
+    )
+    status = serializers.CharField(
+        required=False,
+        allow_blank=True,
+    )
+    amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        required=False,
+        min_value=Decimal('0.01'),
+    )
+
+    def validate_order_number(self, value):
+        val = value.strip()
+        if not val:
+            raise serializers.ValidationError("order_number cannot be blank.")
+        return val
+
+    def validate_razorpay_order_id(self, value):
+        val = value.strip()
+        if not val:
+            raise serializers.ValidationError("razorpay_order_id cannot be blank.")
+        return val
+
+    def validate_razorpay_payment_id(self, value):
+        val = value.strip()
+        if not val:
+            raise serializers.ValidationError("razorpay_payment_id cannot be blank.")
+        return val
+
+    def validate(self, attrs):
+        sig = attrs.get('razorpay_signature') or attrs.get('gateway_signature')
+        if not sig or not sig.strip():
+            raise serializers.ValidationError({
+                "razorpay_signature": "razorpay_signature is required for payment verification."
+            })
+        attrs['razorpay_signature'] = sig.strip()
+        return attrs
+
+
+class PaymentRefundSerializer(serializers.Serializer):
+    """
+    Administrative refund serializer requiring gateway refund confirmation:
+    - order_number: order to refund
+    - gateway_refund_id: verified refund identifier from external gateway
+    - amount: optional refund amount (cannot exceed total)
+    - reason: refund justification
+    """
+    order_number = serializers.CharField(
+        required=True,
+        error_messages={"required": "order_number is required."}
+    )
+    gateway_refund_id = serializers.CharField(
+        required=True,
+        error_messages={"required": "gateway_refund_id is required from the payment gateway."}
+    )
+    amount = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        required=False,
+        min_value=Decimal('0.01'),
+    )
+    reason = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        default="Customer requested refund / order cancellation",
+    )
+
+    def validate_order_number(self, value):
+        val = value.strip()
+        if not val:
+            raise serializers.ValidationError("order_number cannot be blank.")
+        return val
+
+    def validate_gateway_refund_id(self, value):
+        val = value.strip()
+        if not val:
+            raise serializers.ValidationError("gateway_refund_id cannot be blank.")
+        return val
+
+
+# ==============================================================================
+# Delivery Management Serializers (Step 10)
+# ==============================================================================
+
+class DeliverySlotDetailSerializer(serializers.ModelSerializer):
+    """
+    Detailed serializer for delivery slot listing and real-time capacity tracking.
+    """
+    start_time = serializers.TimeField(format='%H:%M:%S')
+    end_time = serializers.TimeField(format='%H:%M:%S')
+    booked_orders = serializers.SerializerMethodField()
+    available_capacity = serializers.SerializerMethodField()
+    is_available = serializers.SerializerMethodField()
+    is_full = serializers.SerializerMethodField()
+
+    class Meta:
+        model = DeliverySlot
+        fields = [
+            'id',
+            'name',
+            'start_time',
+            'end_time',
+            'delivery_date',
+            'max_orders',
+            'booked_orders',
+            'available_capacity',
+            'is_available',
+            'is_full',
+            'is_active',
+        ]
+        read_only_fields = fields
+
+    def get_booked_orders(self, obj):
+        return obj.orders.filter(
+            order_status__in=['pending', 'confirmed', 'processing', 'packed', 'out_for_delivery']
+        ).count()
+
+    def get_available_capacity(self, obj):
+        booked = self.get_booked_orders(obj)
+        return max(0, obj.max_orders - booked)
+
+    def get_is_available(self, obj):
+        return obj.is_active and self.get_available_capacity(obj) > 0
+
+    def get_is_full(self, obj):
+        return self.get_available_capacity(obj) <= 0
+
+
+class DeliveryPartnerSummarySerializer(serializers.ModelSerializer):
+    """
+    Serializer for delivery partner listing and partner metadata.
+    """
+    full_name = serializers.SerializerMethodField()
+    phone_number = serializers.CharField(source='profile.phone_number', read_only=True)
+    active_deliveries_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = User
+        fields = [
+            'id',
+            'username',
+            'first_name',
+            'last_name',
+            'full_name',
+            'email',
+            'phone_number',
+            'is_active',
+            'active_deliveries_count',
+        ]
+        read_only_fields = fields
+
+    def get_full_name(self, obj):
+        return f"{obj.first_name} {obj.last_name}".strip() or obj.username
+
+    def get_active_deliveries_count(self, obj):
+        return obj.assigned_deliveries.filter(
+            order_status__in=['confirmed', 'processing', 'packed', 'out_for_delivery']
+        ).count()
+
+
+class AssignDeliveryPartnerSerializer(serializers.Serializer):
+    """
+    Serializer for administrative delivery partner assignment.
+    Validates user existence, active status, and delivery_partner role.
+    """
+    delivery_partner_id = serializers.IntegerField(
+        required=True,
+        error_messages={"required": "delivery_partner_id is required."}
+    )
+
+    def validate_delivery_partner_id(self, value):
+        try:
+            user = User.objects.select_related('profile').get(pk=value)
+        except User.DoesNotExist:
+            raise serializers.ValidationError("Delivery partner user not found.")
+
+        if not user.is_active:
+            raise serializers.ValidationError("Cannot assign an inactive user as delivery partner.")
+
+        if not hasattr(user, 'profile') or user.profile.role != 'delivery_partner':
+            raise serializers.ValidationError("Selected user is not a registered delivery partner.")
+
+        return value
+
+
+class DeliveryStatusUpdateSerializer(serializers.Serializer):
+    """
+    Serializer for delivery status progression by partner or admin.
+    Requires explicit cod_payment_collected boolean for Cash on Delivery orders.
+    """
+    order_status = serializers.ChoiceField(
+        choices=['out_for_delivery', 'delivered'],
+        required=True,
+        error_messages={"required": "order_status is required."}
+    )
+    delivery_note = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        max_length=255,
+    )
+    cod_payment_collected = serializers.BooleanField(
+        required=False,
+        default=False,
+        help_text="Explicit confirmation by delivery partner or admin that COD payment was collected."
+    )
+
+
+class DeliveryOrderSummarySerializer(serializers.ModelSerializer):
+    """
+    Delivery partner assigned order representation with customer delivery address and payment details.
+    """
+    items_count = serializers.IntegerField(source='items.count', read_only=True)
+    total_items = serializers.SerializerMethodField()
+    order_status_display = serializers.CharField(source='get_order_status_display', read_only=True)
+    payment_status_display = serializers.CharField(source='get_payment_status_display', read_only=True)
+    payment_method = serializers.SerializerMethodField()
+    delivery_slot_details = DeliverySlotSummarySerializer(source='delivery_slot', read_only=True)
+    shipping_address = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Order
+        fields = [
+            'id',
+            'order_number',
+            'order_status',
+            'order_status_display',
+            'payment_status',
+            'payment_status_display',
+            'payment_method',
+            'subtotal',
+            'delivery_charge',
+            'total_amount',
+            'shipping_address',
+            'delivery_slot_details',
+            'items_count',
+            'total_items',
+            'delivered_at',
+            'customer_note',
+            'created_at',
+        ]
+        read_only_fields = fields
+
+    def get_total_items(self, obj):
+        return sum(item.quantity for item in obj.items.all())
+
+    def get_payment_method(self, obj):
+        latest = obj.payments.order_by('-created_at').first()
+        return latest.payment_method if latest else 'COD'
+
+    def get_shipping_address(self, obj):
+        return {
+            'full_name': obj.shipping_full_name,
+            'phone_number': obj.shipping_phone_number,
+            'address_line_1': obj.shipping_address_line_1,
+            'address_line_2': obj.shipping_address_line_2,
+            'landmark': obj.shipping_landmark,
+            'city': obj.shipping_city,
+            'state': obj.shipping_state,
+            'postal_code': obj.shipping_postal_code,
+        }

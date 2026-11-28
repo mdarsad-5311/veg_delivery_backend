@@ -145,3 +145,10 @@ REST_FRAMEWORK = {
 # CORS Configuration
 CORS_ALLOW_ALL_ORIGINS = config('CORS_ALLOW_ALL_ORIGINS', default=True, cast=bool)
 CORS_ALLOW_CREDENTIALS = True
+
+
+# Razorpay Payment Gateway Configuration (TEST MODE)
+RAZORPAY_KEY_ID = config('RAZORPAY_KEY_ID', default='rzp_test_freshveg_placeholder')
+RAZORPAY_KEY_SECRET = config('RAZORPAY_KEY_SECRET', default='test_secret_placeholder_only')
+RAZORPAY_WEBHOOK_SECRET = config('RAZORPAY_WEBHOOK_SECRET', default='test_webhook_secret_placeholder')
+RAZORPAY_CURRENCY = config('RAZORPAY_CURRENCY', default='INR')

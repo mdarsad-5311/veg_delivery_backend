@@ -574,6 +574,19 @@ class Order(models.Model):
         default='pending',
         db_index=True,
     )
+    delivery_partner = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='assigned_deliveries',
+        help_text="Assigned delivery personnel for this order.",
+    )
+    delivered_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="Timestamp when the order was delivered.",
+    )
     customer_note = models.TextField(blank=True, null=True)
 
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
@@ -676,6 +689,42 @@ class Payment(models.Model):
         db_index=True,
         help_text="External payment gateway reference or transaction ID.",
     )
+    gateway_name = models.CharField(
+        max_length=50,
+        default='COD',
+        blank=True,
+        help_text="Payment gateway provider name (e.g. razorpay, COD).",
+    )
+    gateway_order_id = models.CharField(
+        max_length=100,
+        blank=True,
+        null=True,
+        db_index=True,
+        help_text="External payment gateway order identifier (e.g. order_xxxx).",
+    )
+    gateway_payment_id = models.CharField(
+        max_length=100,
+        blank=True,
+        null=True,
+        db_index=True,
+        help_text="External payment gateway payment/capture identifier (e.g. pay_xxxx).",
+    )
+    gateway_signature = models.CharField(
+        max_length=255,
+        blank=True,
+        null=True,
+        help_text="Payment verification signature from gateway.",
+    )
+    currency = models.CharField(
+        max_length=10,
+        default='INR',
+        help_text="ISO 4217 Currency code.",
+    )
+    gateway_response = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Raw or structured gateway metadata for auditing.",
+    )
     amount = models.DecimalField(
         max_digits=10,
         decimal_places=2,
@@ -698,3 +747,34 @@ class Payment(models.Model):
 
     def __str__(self):
         return f"Payment #{self.id} for Order #{self.order.order_number} ({self.payment_method}) - {self.get_payment_status_display()}"
+
+
+# ==============================================================================
+# 12. Webhook Event Model
+# ==============================================================================
+
+class WebhookEvent(models.Model):
+    """
+    Persistent, cluster-safe audit and deduplication log for payment gateway webhooks.
+    """
+    event_id = models.CharField(
+        max_length=150,
+        unique=True,
+        db_index=True,
+        help_text="Unique event identifier from payment gateway.",
+    )
+    gateway = models.CharField(max_length=50, default='razorpay')
+    event_type = models.CharField(max_length=100)
+    payload = models.JSONField(default=dict)
+    processed = models.BooleanField(default=False)
+    processed_at = models.DateTimeField(null=True, blank=True)
+    error_message = models.TextField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = 'Webhook Event'
+        verbose_name_plural = 'Webhook Events'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.gateway} Event {self.event_id} ({self.event_type}) - {'Processed' if self.processed else 'Pending'}"
