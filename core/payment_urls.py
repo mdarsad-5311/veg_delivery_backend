@@ -1,5 +1,5 @@
 """
-URL configuration for FreshVeg Payment Management API (Step 9).
+URL configuration for FreshVeg Payment Management API.
 """
 
 from django.urls import path

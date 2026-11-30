@@ -1,5 +1,5 @@
 """
-URL configuration for FreshVeg Order Management API (Step 8).
+URL configuration for FreshVeg Order Management API.
 """
 
 from django.urls import path

@@ -297,7 +297,7 @@ class ChangePasswordSerializer(serializers.Serializer):
 
 
 # ==============================================================================
-# Category Serializer (Step 4)
+# Category Serializers
 # ==============================================================================
 
 class CategorySerializer(serializers.ModelSerializer):
@@ -339,7 +339,7 @@ class CategorySerializer(serializers.ModelSerializer):
 
 
 # ==============================================================================
-# Product Serializers (Step 5)
+# Product Serializers
 # ==============================================================================
 
 class CategorySummarySerializer(serializers.ModelSerializer):
@@ -471,7 +471,7 @@ class ProductStockUpdateSerializer(serializers.Serializer):
 
 
 # ==============================================================================
-# Address Serializers (Step 6)
+# Address Serializers
 # ==============================================================================
 
 class AddressSerializer(serializers.ModelSerializer):
@@ -549,7 +549,7 @@ class AddressSerializer(serializers.ModelSerializer):
 
 
 # ==============================================================================
-# Cart Serializers (Step 7)
+# Cart Serializers
 # ==============================================================================
 
 class CartItemSerializer(serializers.ModelSerializer):
@@ -765,7 +765,7 @@ class UpdateCartItemSerializer(serializers.Serializer):
 
 
 # ==============================================================================
-# Order Serializers (Step 8)
+# Order Serializers
 # ==============================================================================
 
 class DeliverySlotSummarySerializer(serializers.ModelSerializer):
@@ -1070,7 +1070,7 @@ class OrderStatusUpdateSerializer(serializers.Serializer):
 
 
 # ==============================================================================
-# Payment Serializers (Step 9)
+# Payment Serializers
 # ==============================================================================
 
 class PaymentInitiateSerializer(serializers.Serializer):
@@ -1219,7 +1219,7 @@ class PaymentRefundSerializer(serializers.Serializer):
 
 
 # ==============================================================================
-# Delivery Management Serializers (Step 10)
+# Delivery Management Serializers
 # ==============================================================================
 
 class DeliverySlotDetailSerializer(serializers.ModelSerializer):

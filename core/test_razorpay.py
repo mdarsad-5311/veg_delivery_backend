@@ -1,5 +1,5 @@
 """
-Phase 3D: Razorpay Payment Gateway Hardened Security Verification Tests (TEST MODE).
+Razorpay Payment Gateway Hardened Security Verification Tests.
 Required Security Test Suite:
 1. Missing Razorpay signature rejected.
 2. Empty Razorpay signature rejected.

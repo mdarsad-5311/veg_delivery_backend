@@ -1,5 +1,5 @@
 """
-FreshVeg Payment Gateway Module (Phase 3D - Razorpay TEST MODE).
+FreshVeg Payment Gateway Module.
 """
 
 from .exceptions import (

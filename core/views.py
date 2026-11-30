@@ -209,7 +209,7 @@ class ChangePasswordAPIView(APIView):
 
 
 # ==============================================================================
-# Category CRUD Views (Step 4)
+# Category CRUD Views
 # ==============================================================================
 
 class CategoryListCreateAPIView(APIView):
@@ -349,7 +349,7 @@ class CategoryDetailAPIView(APIView):
 
 
 # ==============================================================================
-# Product Views & Pagination (Step 5)
+# Product Views & Pagination
 # ==============================================================================
 
 class ProductPagination(PageNumberPagination):
@@ -611,7 +611,7 @@ class ProductStockUpdateAPIView(APIView):
 
 
 # ==============================================================================
-# Address Views (Step 6)
+# Address Views
 # ==============================================================================
 
 class AddressListCreateAPIView(APIView):
@@ -768,7 +768,7 @@ class AddressSetDefaultAPIView(APIView):
 
 
 # ==============================================================================
-# Cart Management API Views (Step 7)
+# Cart Management API Views
 # ==============================================================================
 
 def get_or_create_user_cart(user):
@@ -1001,7 +1001,7 @@ class ClearCartView(APIView):
 
 
 # ==============================================================================
-# Order Management API Views (Step 8)
+# Order Management API Views
 # ==============================================================================
 
 def generate_order_number():
@@ -1414,7 +1414,7 @@ class AdminOrderStatusUpdateAPIView(APIView):
 
 
 # ==============================================================================
-# Payment Views (Step 9)
+# Payment Views
 # ==============================================================================
 
 class PaymentInitiateAPIView(APIView):
@@ -2061,7 +2061,7 @@ class OrderPaymentStatusAPIView(APIView):
 
 
 # ==============================================================================
-# Delivery Management Views (Step 10)
+# Delivery Management Views
 #
 # SQLite Concurrency Note:
 # SQLite uses database-level / file-level locking rather than true granular

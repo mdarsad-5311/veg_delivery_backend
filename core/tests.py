@@ -36,7 +36,7 @@ from .permissions import IsCustomer, IsAdminUserRole, IsDeliveryPartner
 
 
 # ==============================================================================
-# Model Tests (Step 2)
+# Model Tests
 # ==============================================================================
 
 class FreshVegModelTests(TestCase):
@@ -293,7 +293,7 @@ class FreshVegModelTests(TestCase):
 
 
 # ==============================================================================
-# Authentication & User Management API Tests (Step 3)
+# Authentication & User Management API Tests
 # ==============================================================================
 
 class AuthenticationAPITests(APITestCase):
@@ -577,7 +577,7 @@ class AuthenticationAPITests(APITestCase):
 
 
 # ==============================================================================
-# Category API Tests (Step 4)
+# Category API Tests
 # ==============================================================================
 
 class CategoryAPITests(APITestCase):
@@ -844,7 +844,7 @@ class CategoryAPITests(APITestCase):
 
 
 # ==============================================================================
-# Product API Tests (Step 5)
+# Product API Tests
 # ==============================================================================
 
 class ProductAPITests(APITestCase):
@@ -1479,7 +1479,7 @@ class ProductAPITests(APITestCase):
 
 
 # ==============================================================================
-# Address API Tests (Step 6)
+# Address API Tests
 # ==============================================================================
 
 class AddressAPITests(APITestCase):
@@ -1813,7 +1813,7 @@ class AddressAPITests(APITestCase):
 
 
 # ==============================================================================
-# 7. Cart API Tests (Step 7)
+# Cart API Tests
 # ==============================================================================
 
 class CartAPITests(APITestCase):
@@ -2265,12 +2265,12 @@ class CartAPITests(APITestCase):
 
 
 # ==============================================================================
-# 9. Order Management API Tests (Step 8)
+# Order Management API Tests
 # ==============================================================================
 
 class OrderAPITests(APITestCase):
     """
-    Comprehensive tests for FreshVeg Order Management APIs (Step 8):
+    Comprehensive tests for FreshVeg Order Management APIs:
     - Checkout with live stock validation and atomic deduction
     - Empty cart, invalid address, cross-user address, and slot validations
     - Slot capacity tracking and concurrency protection
@@ -3047,12 +3047,12 @@ class OrderAPITests(APITestCase):
 
 
 # ==============================================================================
-# 10. Payment Management API Tests (Step 9)
+# Payment Management API Tests
 # ==============================================================================
 
 class PaymentAPITests(APITestCase):
     """
-    Comprehensive test suite for Payment Management APIs (Step 9):
+    Comprehensive test suite for Payment Management APIs:
     - Payment initiation (online, UPI, COD) with amount validation and order ownership
     - Server-side payment verification, atomic transition, and idempotency
     - Webhook architecture with signature verification and replay prevention
@@ -3794,12 +3794,12 @@ class PaymentAPITests(APITestCase):
 
 
 # ==============================================================================
-# 11. Delivery Management API Tests (Step 10)
+# Delivery Management API Tests
 # ==============================================================================
 
 class DeliveryAPITests(APITestCase):
     """
-    Comprehensive test suite for Delivery Management APIs (Step 10):
+    Comprehensive test suite for Delivery Management APIs:
     - Real-time delivery slot listing, date filtering, and capacity enforcement
     - Delivery partner administrative listing and assignment
     - Role validation: rejection of inactive users or customer accounts
@@ -4408,7 +4408,7 @@ class DeliveryAPITests(APITestCase):
 
 
 # ==============================================================================
-# Step 11 – Django Admin Final Review and Management Tests
+# Django Admin Final Review and Management Tests
 # ==============================================================================
 
 class AdminManagementTests(TestCase):
@@ -5250,12 +5250,12 @@ class AdminManagementTests(TestCase):
 
 
 # ==============================================================================
-# Step 12 – Final Backend API Integration, End-to-End Testing, and Readiness Tests
+# Final Backend API Integration, End-to-End Testing, and Readiness Tests
 # ==============================================================================
 
 class Step12EndToEndIntegrationTests(APITestCase):
     """
-    Step 12 Comprehensive Integration Test Suite:
+    Comprehensive Integration Test Suite:
     - End-to-End Customer Journey (registration to checkout, inspection, and cancellation)
     - Inventory deduction, snapshot accuracy, and stock restoration verification
     - End-to-End Delivery Partner Lifecycle with COD payment collection safety
@@ -5366,7 +5366,7 @@ class Step12EndToEndIntegrationTests(APITestCase):
         12. Cancel order and verify inventory restoration
         13. View payment status
         """
-        # Step 1: Register customer
+        # 1. Register customer
         reg_payload = {
             "full_name": "Shyam Kumar",
             "email": "shyam@freshveg.local",
@@ -5379,7 +5379,7 @@ class Step12EndToEndIntegrationTests(APITestCase):
         self.assertIn('token', reg_res.data)
         username = reg_res.data['user']['username']
 
-        # Step 2: Login and obtain authentication credentials
+        # 2. Login and obtain authentication credentials
         login_payload = {
             "identifier": "shyam@freshveg.local",
             "password": "Password123!",
@@ -5389,12 +5389,12 @@ class Step12EndToEndIntegrationTests(APITestCase):
         token = login_res.data['token']
         self.client.credentials(HTTP_AUTHORIZATION=f'Token {token}')
 
-        # Step 3: Fetch categories
+        # 3. Fetch categories
         cat_res = self.client.get('/api/categories/')
         self.assertEqual(cat_res.status_code, status.HTTP_200_OK)
         self.assertGreaterEqual(len(cat_res.data), 1)
 
-        # Step 4: Fetch products and product details
+        # 4. Fetch products and product details
         prod_res = self.client.get('/api/products/')
         self.assertEqual(prod_res.status_code, status.HTTP_200_OK)
         self.assertGreaterEqual(len(prod_res.data), 2)
@@ -5403,7 +5403,7 @@ class Step12EndToEndIntegrationTests(APITestCase):
         self.assertEqual(carrot_detail_res.status_code, status.HTTP_200_OK)
         self.assertEqual(Decimal(carrot_detail_res.data['effective_price']), Decimal('50.00'))
 
-        # Step 5: Add products to cart (Carrot x2, Tomato x1)
+        # 5. Add products to cart (Carrot x2, Tomato x1)
         cart_add_1 = self.client.post('/api/cart/add/', {
             "product_id": self.carrot.id,
             "quantity": 2,
@@ -5424,7 +5424,7 @@ class Step12EndToEndIntegrationTests(APITestCase):
         # Subtotal: 2 * 50.00 + 1 * 40.00 = 140.00
         self.assertEqual(Decimal(cart_view.data['subtotal']), Decimal('140.00'))
 
-        # Step 6: Update cart quantity (Increase Carrot to 3)
+        # 6. Update cart quantity (Increase Carrot to 3)
         cart_update_res = self.client.patch(f'/api/cart/update/{carrot_item_id}/', {
             "quantity": 3,
         })
@@ -5432,14 +5432,14 @@ class Step12EndToEndIntegrationTests(APITestCase):
         # Subtotal: 3 * 50.00 + 1 * 40.00 = 190.00
         self.assertEqual(Decimal(cart_update_res.data['cart']['subtotal']), Decimal('190.00'))
 
-        # Step 7: Remove cart item (Remove Tomato)
+        # 7. Remove cart item (Remove Tomato)
         cart_remove_res = self.client.delete(f'/api/cart/remove/{tomato_item_id}/')
         self.assertEqual(cart_remove_res.status_code, status.HTTP_200_OK)
         self.assertEqual(cart_remove_res.data['cart']['total_items'], 3)
         # Subtotal: 3 * 50.00 = 150.00
         self.assertEqual(Decimal(cart_remove_res.data['cart']['subtotal']), Decimal('150.00'))
 
-        # Step 8: Create and select delivery address
+        # 8. Create and select delivery address
         addr_res = self.client.post('/api/addresses/', {
             "full_name": "Shyam Kumar",
             "phone_number": "9812345678",
@@ -5453,12 +5453,12 @@ class Step12EndToEndIntegrationTests(APITestCase):
         self.assertEqual(addr_res.status_code, status.HTTP_201_CREATED)
         address_id = addr_res.data['address']['id']
 
-        # Step 9: Fetch available delivery slots
+        # 9. Fetch available delivery slots
         slots_res = self.client.get('/api/delivery/slots/')
         self.assertEqual(slots_res.status_code, status.HTTP_200_OK)
         self.assertGreaterEqual(len(slots_res.data), 1)
 
-        # Step 10: Checkout and create order
+        # 10. Checkout and create order
         initial_carrot_stock = self.carrot.stock_quantity  # 100
         checkout_res = self.client.post('/api/orders/checkout/', {
             "address_id": address_id,
@@ -5478,7 +5478,7 @@ class Step12EndToEndIntegrationTests(APITestCase):
         cart_after_checkout = self.client.get('/api/cart/')
         self.assertEqual(cart_after_checkout.data['total_items'], 0)
 
-        # Step 11: View order history and order details
+        # 11. View order history and order details
         orders_list_res = self.client.get('/api/orders/')
         self.assertEqual(orders_list_res.status_code, status.HTTP_200_OK)
         order_items = orders_list_res.data['results'] if 'results' in orders_list_res.data else orders_list_res.data
@@ -5496,7 +5496,7 @@ class Step12EndToEndIntegrationTests(APITestCase):
         self.assertEqual(line_item['product_name'], 'Organic Carrot 1kg')
         self.assertIn('product_image', line_item)
 
-        # Step 12: Cancel an eligible order
+        # 12. Cancel an eligible order
         cancel_res = self.client.post(f'/api/orders/{order_number}/cancel/', {
             "reason": "Need to reschedule order",
         })
@@ -5507,7 +5507,7 @@ class Step12EndToEndIntegrationTests(APITestCase):
         self.carrot.refresh_from_db()
         self.assertEqual(self.carrot.stock_quantity, initial_carrot_stock)  # 100
 
-        # Step 13: View payment status
+        # 13. View payment status
         pay_status_res = self.client.get(f'/api/orders/{order_number}/payment-status/')
         self.assertEqual(pay_status_res.status_code, status.HTTP_200_OK)
         self.assertEqual(pay_status_res.data['order_number'], order_number)

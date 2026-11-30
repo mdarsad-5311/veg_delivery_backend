@@ -1,5 +1,5 @@
 """
-URL configuration for FreshVeg Delivery Management API (Step 10).
+URL configuration for FreshVeg Delivery Management API.
 """
 
 from django.urls import path

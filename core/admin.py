@@ -1,6 +1,5 @@
 """
 Django Admin Configuration for FreshVeg Core Models.
-Step 11 - Django Admin Final Review and Management.
 """
 
 from decimal import Decimal

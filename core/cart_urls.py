@@ -1,5 +1,5 @@
 """
-URL configuration for FreshVeg Cart API (Step 7).
+URL configuration for FreshVeg Cart API.
 """
 
 from django.urls import path
