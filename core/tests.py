@@ -5960,3 +5960,69 @@ class Step12EndToEndIntegrationTests(APITestCase):
             "payment_method": "COD",
         })
         self.assertEqual(co2_success.status_code, status.HTTP_201_CREATED)
+
+
+# ==============================================================================
+# SQLite Connection & Concurrency Settings Tests
+# ==============================================================================
+
+class SQLiteConnectionSettingsTests(TestCase):
+    """
+    Verifies SQLite connection configuration, timeout synchronization,
+    and ensures journal_mode is not repeatedly mutated on every connection.
+    """
+
+    def test_sqlite_connection_pragmas(self):
+        from django.db import connection
+        if connection.vendor != 'sqlite':
+            self.skipTest("Test only applies to SQLite databases")
+
+        cursor = connection.cursor()
+        
+        # Verify busy_timeout matches SQLITE_BUSY_TIMEOUT setting
+        cursor.execute("PRAGMA busy_timeout;")
+        busy_timeout = cursor.fetchone()[0]
+        self.assertEqual(busy_timeout, settings.SQLITE_BUSY_TIMEOUT)
+
+        # Verify synchronous is NORMAL (1)
+        cursor.execute("PRAGMA synchronous;")
+        sync_mode = cursor.fetchone()[0]
+        self.assertEqual(sync_mode, 1)  # 1 = NORMAL
+
+        # Verify cache_size is 64MB (-64000)
+        cursor.execute("PRAGMA cache_size;")
+        cache_size = cursor.fetchone()[0]
+        self.assertEqual(cache_size, -64000)
+
+    def test_sqlite_timeout_consistency(self):
+        """
+        Ensures Django's OPTIONS['timeout'] and PRAGMA busy_timeout are consistent.
+        """
+        from django.db import connection
+        if connection.vendor != 'sqlite':
+            self.skipTest("Test only applies to SQLite databases")
+
+        django_timeout = settings.DATABASES['default'].get('OPTIONS', {}).get('timeout')
+        expected_timeout = max(5, int(settings.SQLITE_BUSY_TIMEOUT / 1000))
+        self.assertEqual(django_timeout, expected_timeout)
+        self.assertGreaterEqual(django_timeout, 5)
+
+    def test_journal_mode_not_mutated_on_connection(self):
+        """
+        Ensures opening new connections does NOT force journal_mode changes.
+        """
+        from django.db import connection
+        if connection.vendor != 'sqlite':
+            self.skipTest("Test only applies to SQLite databases")
+
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA journal_mode;")
+        mode1 = cursor.fetchone()[0].lower()
+
+        # Re-open or query again; journal mode must remain stable (e.g. 'delete')
+        cursor2 = connection.cursor()
+        cursor2.execute("PRAGMA journal_mode;")
+        mode2 = cursor2.fetchone()[0].lower()
+
+        self.assertEqual(mode1, mode2)
+

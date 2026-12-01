@@ -72,15 +72,39 @@ TEMPLATES = [
 WSGI_APPLICATION = 'veg_delivery_backend.wsgi.application'
 
 
-# Database
-# https://docs.djangoproject.com/en/6.1/ref/settings/#databases
+# SQLite Concurrency & Connection Configuration
+# SQLITE_BUSY_TIMEOUT is configurable via environment (default: 5000ms local, 10000ms for staging/PythonAnywhere)
+SQLITE_BUSY_TIMEOUT = config('SQLITE_BUSY_TIMEOUT', default=5000, cast=int)
+# Django connection timeout in seconds, synchronized with busy_timeout (minimum 5s)
+SQLITE_CONNECTION_TIMEOUT = max(5, int(SQLITE_BUSY_TIMEOUT / 1000))
 
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
         'NAME': BASE_DIR / 'db.sqlite3',
+        'OPTIONS': {
+            'timeout': SQLITE_CONNECTION_TIMEOUT,
+        },
     }
 }
+
+# SQLite Connection Optimization
+# Note: PRAGMA journal_mode is a persistent database-level property stored in the
+# file header and must NOT be executed on every connection. Only connection-level
+# ephemeral parameters (busy_timeout, synchronous, cache_size) are configured here.
+from django.db.backends.signals import connection_created
+from django.dispatch import receiver
+
+@receiver(connection_created)
+def configure_sqlite_connection(sender, connection, **kwargs):
+    if connection.vendor == 'sqlite':
+        cursor = connection.cursor()
+        cursor.execute(f'PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT};')
+        cursor.execute('PRAGMA synchronous = NORMAL;')
+        cursor.execute('PRAGMA cache_size = -64000;')  # 64MB memory cache
+
+
+
 
 
 # Password validation
@@ -152,3 +176,66 @@ RAZORPAY_KEY_ID = config('RAZORPAY_KEY_ID', default='rzp_test_freshveg_placehold
 RAZORPAY_KEY_SECRET = config('RAZORPAY_KEY_SECRET', default='test_secret_placeholder_only')
 RAZORPAY_WEBHOOK_SECRET = config('RAZORPAY_WEBHOOK_SECRET', default='test_webhook_secret_placeholder')
 RAZORPAY_CURRENCY = config('RAZORPAY_CURRENCY', default='INR')
+
+
+# Staging & Production Security Hardening
+SECURE_SSL_REDIRECT = config('SECURE_SSL_REDIRECT', default=False, cast=bool)
+SESSION_COOKIE_SECURE = config('SESSION_COOKIE_SECURE', default=False, cast=bool)
+CSRF_COOKIE_SECURE = config('CSRF_COOKIE_SECURE', default=False, cast=bool)
+SECURE_BROWSER_XSS_FILTER = True
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = 'DENY'
+SECURE_HSTS_SECONDS = config('SECURE_HSTS_SECONDS', default=0, cast=int)
+SECURE_HSTS_INCLUDE_SUBDOMAINS = config('SECURE_HSTS_INCLUDE_SUBDOMAINS', default=False, cast=bool)
+SECURE_HSTS_PRELOAD = config('SECURE_HSTS_PRELOAD', default=False, cast=bool)
+
+
+# Logging & Error Monitoring Configuration
+LOGS_DIR = BASE_DIR / 'logs'
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'verbose': {
+            'format': '[{asctime}] {levelname} [{name}:{lineno}] {message}',
+            'style': '{',
+        },
+        'simple': {
+            'format': '{levelname} {message}',
+            'style': '{',
+        },
+    },
+    'handlers': {
+        'console': {
+            'class': 'logging.StreamHandler',
+            'formatter': 'verbose',
+        },
+        'file': {
+            'class': 'logging.handlers.RotatingFileHandler',
+            'filename': LOGS_DIR / 'django.log',
+            'maxBytes': 1024 * 1024 * 5,  # 5 MB
+            'backupCount': 5,
+            'formatter': 'verbose',
+        },
+    },
+    'loggers': {
+        'django': {
+            'handlers': ['console', 'file'],
+            'level': config('DJANGO_LOG_LEVEL', default='INFO'),
+            'propagate': True,
+        },
+        'django.request': {
+            'handlers': ['console', 'file'],
+            'level': 'WARNING',
+            'propagate': False,
+        },
+        'core': {
+            'handlers': ['console', 'file'],
+            'level': config('APP_LOG_LEVEL', default='INFO'),
+            'propagate': True,
+        },
+    },
+}
+

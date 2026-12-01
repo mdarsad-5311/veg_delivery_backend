@@ -499,6 +499,14 @@ class AddressSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id', 'user', 'created_at', 'updated_at']
 
+    def to_internal_value(self, data):
+        if isinstance(data, dict) and 'address_type' in data:
+            val = str(data['address_type']).strip().lower()
+            if val == 'work':
+                data = data.copy()
+                data['address_type'] = 'office'
+        return super().to_internal_value(data)
+
     def validate_full_name(self, value):
         name = value.strip()
         if not name:
