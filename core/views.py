@@ -87,6 +87,7 @@ class RegisterAPIView(APIView):
     Registers a new customer account, creates profile, and issues an auth token.
     """
     permission_classes = [permissions.AllowAny]
+    throttle_scope = 'auth'
 
     def post(self, request, *args, **kwargs):
         serializer = UserRegistrationSerializer(data=request.data)
@@ -110,6 +111,7 @@ class LoginAPIView(APIView):
     Authenticates a user via email, mobile number, or username and returns a token.
     """
     permission_classes = [permissions.AllowAny]
+    throttle_scope = 'auth'
 
     def post(self, request, *args, **kwargs):
         serializer = UserLoginSerializer(data=request.data)
@@ -186,6 +188,7 @@ class ChangePasswordAPIView(APIView):
     Validates current password, applies new password, and invalidates old tokens.
     """
     permission_classes = [permissions.IsAuthenticated]
+    throttle_scope = 'auth'
 
     def post(self, request, *args, **kwargs):
         serializer = ChangePasswordSerializer(data=request.data, user=request.user)
@@ -1027,6 +1030,7 @@ class OrderCheckoutAPIView(APIView):
     - Empties customer cart upon successful placement
     """
     permission_classes = [permissions.IsAuthenticated]
+    throttle_scope = 'checkout'
 
     def post(self, request, *args, **kwargs):
         serializer = OrderCreateSerializer(data=request.data, context={'request': request})
@@ -1426,6 +1430,7 @@ class PaymentInitiateAPIView(APIView):
     and returns secure transaction reference.
     """
     permission_classes = [permissions.IsAuthenticated]
+    throttle_scope = 'payment'
 
     def post(self, request, *args, **kwargs):
         serializer = PaymentInitiateSerializer(data=request.data)

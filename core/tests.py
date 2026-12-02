@@ -6026,3 +6026,245 @@ class SQLiteConnectionSettingsTests(TestCase):
 
         self.assertEqual(mode1, mode2)
 
+
+class SecurityHardeningTestCase(APITestCase):
+    """
+    Phase 14 Security Hardening Test Suite:
+    - DRF anonymous, authenticated, auth-scoped, and checkout-scoped throttling
+    - Production HSTS, reverse-proxy header, and BrowsableAPIRenderer restrictions
+    - Serializer image upload size, extension, content-type, and Pillow validation
+    """
+
+    VALID_GIF_BYTES = (
+        b'\x47\x49\x46\x38\x39\x61\x01\x00\x01\x00\x00\x00\x00\x21\xf9\x04'
+        b'\x01\x0a\x00\x01\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02'
+        b'\x02\x4c\x01\x00\x3b'
+    )
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        self.user = User.objects.create_user(
+            username='sec_customer',
+            email='sec_customer@freshveg.local',
+            password='StrongPass@2026',
+        )
+        UserProfile.objects.create(
+            user=self.user,
+            phone_number='9811112222',
+            role='customer',
+        )
+        Cart.objects.get_or_create(user=self.user)
+        self.user_token = Token.objects.create(user=self.user)
+
+        self.admin_user = User.objects.create_user(
+            username='sec_admin',
+            email='sec_admin@freshveg.local',
+            password='AdminPass@2026',
+            is_staff=True,
+        )
+        UserProfile.objects.create(
+            user=self.admin_user,
+            phone_number='9811113333',
+            role='admin',
+        )
+        self.admin_token = Token.objects.create(user=self.admin_user)
+        self.category = Category.objects.create(name='Security Test Veg')
+
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_view_throttle_scopes_configured(self):
+        from .views import (
+            RegisterAPIView,
+            LoginAPIView,
+            ChangePasswordAPIView,
+            OrderCheckoutAPIView,
+            PaymentInitiateAPIView,
+        )
+        self.assertEqual(RegisterAPIView.throttle_scope, 'auth')
+        self.assertEqual(LoginAPIView.throttle_scope, 'auth')
+        self.assertEqual(ChangePasswordAPIView.throttle_scope, 'auth')
+        self.assertEqual(OrderCheckoutAPIView.throttle_scope, 'checkout')
+        self.assertEqual(PaymentInitiateAPIView.throttle_scope, 'payment')
+
+    def test_anonymous_throttle_within_and_exceeding_limits(self):
+        from unittest.mock import patch
+        from rest_framework.throttling import SimpleRateThrottle
+
+        with patch.dict(SimpleRateThrottle.THROTTLE_RATES, {'anon': '2/minute'}):
+            r1 = self.client.get('/api/categories/')
+            r2 = self.client.get('/api/categories/')
+            r3 = self.client.get('/api/categories/')
+            self.assertEqual(r1.status_code, status.HTTP_200_OK)
+            self.assertEqual(r2.status_code, status.HTTP_200_OK)
+            self.assertEqual(r3.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    def test_authenticated_user_throttle_within_and_exceeding_limits(self):
+        from unittest.mock import patch
+        from rest_framework.throttling import SimpleRateThrottle
+
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.user_token.key}')
+        with patch.dict(SimpleRateThrottle.THROTTLE_RATES, {'user': '2/minute'}):
+            r1 = self.client.get('/api/auth/profile/')
+            r2 = self.client.get('/api/auth/profile/')
+            r3 = self.client.get('/api/auth/profile/')
+            self.assertEqual(r1.status_code, status.HTTP_200_OK)
+            self.assertEqual(r2.status_code, status.HTTP_200_OK)
+            self.assertEqual(r3.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    def test_auth_and_checkout_scoped_throttling(self):
+        from unittest.mock import patch
+        from rest_framework.throttling import SimpleRateThrottle
+
+        with patch.dict(
+            SimpleRateThrottle.THROTTLE_RATES,
+            {
+                'anon': '100/minute',
+                'user': '100/minute',
+                'auth': '2/minute',
+                'checkout': '1/minute',
+                'payment': '1/minute',
+            },
+        ):
+            # Auth scope: login allows 2 attempts, blocks 3rd
+            l1 = self.client.post('/api/auth/login/', {'identifier': 'sec_customer', 'password': 'wrong'})
+            l2 = self.client.post('/api/auth/login/', {'identifier': 'sec_customer', 'password': 'wrong'})
+            l3 = self.client.post('/api/auth/login/', {'identifier': 'sec_customer', 'password': 'wrong'})
+            self.assertEqual(l1.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(l2.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(l3.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+            # Checkout & payment scopes: authenticated user hits 429 on 2nd attempt
+            self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.user_token.key}')
+            c1 = self.client.post('/api/orders/checkout/', {})
+            c2 = self.client.post('/api/orders/checkout/', {})
+            self.assertEqual(c1.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(c2.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+            p1 = self.client.post('/api/payments/initiate/', {})
+            p2 = self.client.post('/api/payments/initiate/', {})
+            self.assertEqual(p1.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(p2.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    def test_production_hsts_proxy_and_renderer_config(self):
+        import importlib
+        import veg_delivery_backend.settings as proj_settings
+
+        # Active proxy and non-subdomain/preload safety guarantees
+        self.assertEqual(settings.SECURE_PROXY_SSL_HEADER, ('HTTP_X_FORWARDED_PROTO', 'https'))
+        self.assertFalse(settings.SECURE_HSTS_INCLUDE_SUBDOMAINS)
+        self.assertFalse(settings.SECURE_HSTS_PRELOAD)
+
+        # Verify proxy SSL header prevents redirect loop when SECURE_SSL_REDIRECT=True
+        with self.settings(SECURE_SSL_REDIRECT=True, SECURE_HSTS_SECONDS=3600):
+            res_https_proxy = self.client.get(
+                '/api/categories/',
+                HTTP_X_FORWARDED_PROTO='https',
+            )
+            self.assertEqual(res_https_proxy.status_code, status.HTTP_200_OK)
+            self.assertEqual(
+                res_https_proxy.get('Strict-Transport-Security'),
+                'max-age=3600',
+            )
+
+        # Simulate DEBUG=False module evaluation cleanly via env override
+        orig_debug = os.environ.get('DEBUG')
+        orig_hsts = os.environ.get('SECURE_HSTS_SECONDS')
+        try:
+            os.environ['DEBUG'] = 'False'
+            os.environ.pop('SECURE_HSTS_SECONDS', None)
+            importlib.reload(proj_settings)
+            self.assertFalse(proj_settings.DEBUG)
+            self.assertEqual(proj_settings.SECURE_HSTS_SECONDS, 3600)
+            self.assertFalse(proj_settings.SECURE_HSTS_INCLUDE_SUBDOMAINS)
+            self.assertFalse(proj_settings.SECURE_HSTS_PRELOAD)
+            self.assertNotIn(
+                'rest_framework.renderers.BrowsableAPIRenderer',
+                proj_settings.REST_FRAMEWORK['DEFAULT_RENDERER_CLASSES'],
+            )
+            self.assertEqual(
+                proj_settings.REST_FRAMEWORK['DEFAULT_RENDERER_CLASSES'],
+                ['rest_framework.renderers.JSONRenderer'],
+            )
+        finally:
+            if orig_debug is None:
+                os.environ.pop('DEBUG', None)
+            else:
+                os.environ['DEBUG'] = orig_debug
+            if orig_hsts is None:
+                os.environ.pop('SECURE_HSTS_SECONDS', None)
+            else:
+                os.environ['SECURE_HSTS_SECONDS'] = orig_hsts
+            importlib.reload(proj_settings)
+
+    def test_image_upload_validation_rejects_invalid_and_oversized_files(self):
+        self.client.credentials(HTTP_AUTHORIZATION=f'Token {self.admin_token.key}')
+
+        # 1. Invalid extension (.svg / script)
+        bad_ext = SimpleUploadedFile(
+            name='payload.svg',
+            content=b'<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+            content_type='image/svg+xml',
+        )
+        res_ext = self.client.post(
+            '/api/products/',
+            {
+                'name': 'Bad Ext Veg',
+                'category': self.category.id,
+                'price': '20.00',
+                'unit': 'kg',
+                'stock_quantity': 10,
+                'image': bad_ext,
+            },
+            format='multipart',
+        )
+        self.assertEqual(res_ext.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('image', res_ext.data)
+
+        # 2. Renamed non-image content disguised as .jpg
+        fake_img = SimpleUploadedFile(
+            name='fake.jpg',
+            content=b'<html>not an image</html>',
+            content_type='image/jpeg',
+        )
+        res_fake = self.client.post(
+            '/api/categories/',
+            {'name': 'Fake Image Cat', 'image': fake_img},
+            format='multipart',
+        )
+        self.assertEqual(res_fake.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('image', res_fake.data)
+
+        # 3. Oversized file (> 5 MB)
+        oversized = SimpleUploadedFile(
+            name='large.gif',
+            content=self.VALID_GIF_BYTES + (b'0' * (5 * 1024 * 1024 + 64)),
+            content_type='image/gif',
+        )
+        res_big = self.client.post(
+            '/api/categories/',
+            {'name': 'Oversized Cat', 'image': oversized},
+            format='multipart',
+        )
+        self.assertEqual(res_big.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('image', res_big.data)
+
+        # 4. Valid GIF still succeeds
+        valid_img = SimpleUploadedFile(
+            name='valid_sec_test.gif',
+            content=self.VALID_GIF_BYTES,
+            content_type='image/gif',
+        )
+        res_ok = self.client.post(
+            '/api/categories/',
+            {'name': 'Valid Upload Cat', 'image': valid_img},
+            format='multipart',
+        )
+        self.assertEqual(res_ok.status_code, status.HTTP_201_CREATED)
+        created = Category.objects.get(name='Valid Upload Cat')
+        if created.image and hasattr(created.image, 'path') and os.path.exists(created.image.path):
+            os.remove(created.image.path)
+
+

@@ -2,6 +2,7 @@
 Serializers for FreshVeg Authentication and User Management.
 """
 
+import os
 from decimal import Decimal
 from rest_framework import serializers
 from django.contrib.auth.models import User
@@ -19,6 +20,56 @@ from .models import (
     Payment,
     DeliverySlot,
 )
+
+
+MAX_IMAGE_UPLOAD_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
+ALLOWED_IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.gif'}
+ALLOWED_IMAGE_CONTENT_TYPES = {
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+}
+ALLOWED_PILLOW_FORMATS = {'JPEG', 'PNG', 'WEBP', 'GIF'}
+
+
+def validate_uploaded_image(image_file):
+    """Validate uploaded image size, extension, MIME type, and Pillow image content."""
+    if not image_file:
+        return image_file
+
+    file_size = getattr(image_file, 'size', None)
+    if file_size is not None and file_size > MAX_IMAGE_UPLOAD_SIZE_BYTES:
+        raise serializers.ValidationError("Image file size must not exceed 5 MB.")
+
+    filename = getattr(image_file, 'name', '') or ''
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in ALLOWED_IMAGE_EXTENSIONS:
+        raise serializers.ValidationError(
+            "Unsupported image extension. Allowed formats: JPG, JPEG, PNG, WEBP, GIF."
+        )
+
+    content_type = (getattr(image_file, 'content_type', '') or '').lower()
+    if content_type and content_type not in ALLOWED_IMAGE_CONTENT_TYPES:
+        raise serializers.ValidationError("Unsupported image content type.")
+
+    try:
+        from PIL import Image
+
+        pos = image_file.tell() if hasattr(image_file, 'tell') else 0
+        image_file.seek(0)
+        with Image.open(image_file) as img:
+            img_format = (img.format or '').upper()
+            img.verify()
+        image_file.seek(pos)
+        if img_format and img_format not in ALLOWED_PILLOW_FORMATS:
+            raise serializers.ValidationError("Unsupported image content format.")
+    except serializers.ValidationError:
+        raise
+    except Exception:
+        raise serializers.ValidationError("Invalid or corrupted image file.")
+
+    return image_file
 
 
 # ==============================================================================
@@ -100,6 +151,9 @@ class UserProfileSerializer(serializers.ModelSerializer):
         if value and UserProfile.objects.filter(phone_number=value).exclude(user=user).exists():
             raise serializers.ValidationError("An account with this phone number already exists.")
         return value
+
+    def validate_profile_image(self, value):
+        return validate_uploaded_image(value)
 
     def update(self, instance, validated_data):
         profile_data = validated_data.pop('profile', {})
@@ -337,6 +391,9 @@ class CategorySerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("A category with this name already exists.")
         return name_clean
 
+    def validate_image(self, value):
+        return validate_uploaded_image(value)
+
 
 # ==============================================================================
 # Product Serializers
@@ -424,6 +481,9 @@ class ProductSerializer(serializers.ModelSerializer):
         if value is not None and value < Decimal('0.00'):
             raise serializers.ValidationError("Discount price cannot be negative.")
         return value
+
+    def validate_image(self, value):
+        return validate_uploaded_image(value)
 
     def validate(self, attrs):
         price = attrs.get('price')
